@@ -11,10 +11,10 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"my-harness/pkg/agent"
-	"my-harness/pkg/contextmgr"
-	"my-harness/pkg/llm"
-	"my-harness/pkg/tool"
+	"github.com/djhwyy/Releaf/pkg/agent"
+	"github.com/djhwyy/Releaf/pkg/contextmgr"
+	"github.com/djhwyy/Releaf/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
 // ToolNameDelegateTask 是主 Agent 用于下发子任务给子 Agent 的工具名。

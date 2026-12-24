@@ -9,8 +9,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"my-harness/pkg/llm"
-	"my-harness/pkg/tool"
+	"github.com/djhwyy/Releaf/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
 const Guidance = `你决定下一轮需要看到哪些证据。收到用户纠正、原假设被证伪或切换阶段时，判断：留下这些记录会帮助下一步，还是容易让你误用旧结论？后者应主动整理，不用等自动压缩；视图仍清楚就直接推进，不必按轮数整理。

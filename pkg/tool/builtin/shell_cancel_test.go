@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"my-harness/pkg/tool"
+	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
 func TestShellCancellationStopsPipeline(t *testing.T) {

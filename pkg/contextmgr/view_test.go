@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"my-harness/pkg/llm"
-	"my-harness/pkg/tool"
+	"github.com/djhwyy/Releaf/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
 func assistant(m *Manager, text string) {

@@ -13,11 +13,11 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"my-harness/pkg/agent"
-	"my-harness/pkg/contextmgr"
-	"my-harness/pkg/llm"
-	"my-harness/pkg/tool"
-	"my-harness/pkg/tool/builtin"
+	"github.com/djhwyy/Releaf/pkg/agent"
+	"github.com/djhwyy/Releaf/pkg/contextmgr"
+	"github.com/djhwyy/Releaf/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/tool"
+	"github.com/djhwyy/Releaf/pkg/tool/builtin"
 )
 
 // TestEndToEndWithOpenAIClient 串起真实 OpenAI 兼容 HTTP 客户端、内置工具、上下文控制工具与 agent loop。

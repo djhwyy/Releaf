@@ -11,11 +11,11 @@ import (
 	"sync"
 	"testing"
 
-	"my-harness/pkg/agent"
-	"my-harness/pkg/contextmgr"
-	"my-harness/pkg/llm"
-	"my-harness/pkg/skill"
-	"my-harness/pkg/tool"
+	"github.com/djhwyy/Releaf/pkg/agent"
+	"github.com/djhwyy/Releaf/pkg/contextmgr"
+	"github.com/djhwyy/Releaf/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/skill"
+	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
 type fakeClient struct {

@@ -9,7 +9,7 @@ import (
 
 func writeConfigFile(t *testing.T, content string) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "harness.toml")
+	path := filepath.Join(t.TempDir(), "config.toml")
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -112,19 +112,19 @@ A = "one"
 }
 
 func TestExpandEnvRefs(t *testing.T) {
-	t.Setenv("TEST_HARNESS_TOKEN", "secret-token")
+	t.Setenv("TEST_RELEAF_TOKEN", "secret-token")
 	path := writeConfigFile(t, `
 [model_providers.a]
 base_url = "http://a/v1"
-api_key = "${TEST_HARNESS_TOKEN}"
+api_key = "${TEST_RELEAF_TOKEN}"
 
 [mcp_servers.fs]
 command = "npx"
 
 [mcp_servers.fs.env]
-TOKEN = "${TEST_HARNESS_TOKEN}"
-PREFIX = "Bearer ${TEST_HARNESS_TOKEN}"
-MISSING = "${TEST_HARNESS_UNSET_VAR}"
+TOKEN = "${TEST_RELEAF_TOKEN}"
+PREFIX = "Bearer ${TEST_RELEAF_TOKEN}"
+MISSING = "${TEST_RELEAF_UNSET_VAR}"
 `)
 	f, err := LoadFile(path)
 	if err != nil {
@@ -292,29 +292,5 @@ func TestLoadFileMissingAndBadTOML(t *testing.T) {
 	}
 	if _, err := LoadFile(""); err == nil {
 		t.Fatal("empty path should error")
-	}
-}
-
-func TestFindDefaultPath(t *testing.T) {
-	dir := t.TempDir()
-	if got := FindDefaultPath(dir); got != "" {
-		t.Fatalf("expected empty, got %q", got)
-	}
-	nested := filepath.Join(dir, ".harness", "config.toml")
-	if err := os.MkdirAll(filepath.Dir(nested), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(nested, []byte(""), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if got := FindDefaultPath(dir); got != nested {
-		t.Fatalf("got %q, want %q", got, nested)
-	}
-	top := filepath.Join(dir, "harness.toml")
-	if err := os.WriteFile(top, []byte(""), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if got := FindDefaultPath(dir); got != top {
-		t.Fatalf("harness.toml 应优先，got %q", got)
 	}
 }

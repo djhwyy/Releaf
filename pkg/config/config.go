@@ -1,4 +1,4 @@
-// Package config 加载 harness 的 TOML 配置文件（类似 Codex 的 config.toml）。
+// Package config 加载 Releaf 的 TOML 配置文件（类似 Codex 的 config.toml）。
 // 支持模型、provider、agent 运行参数、MCP server 与 session 等配置。
 package config
 
@@ -13,10 +13,10 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
-	"my-harness/pkg/task"
+	"github.com/djhwyy/Releaf/pkg/task"
 )
 
-// File 是 harness.toml 的顶层结构。
+// File 是 config.toml 的顶层结构。
 type File struct {
 	// Model 是默认模型名称。
 	Model string `toml:"model"`
@@ -368,20 +368,5 @@ func providerNames(m map[string]Provider) []string {
 	return names
 }
 
-// FindDefaultPath 在 dir 下按约定顺序查找默认配置文件：harness.toml、.harness/config.toml。
-// 找不到时返回空字符串。
-func FindDefaultPath(dir string) string {
-	if strings.TrimSpace(dir) == "" {
-		dir = "."
-	}
-	candidates := []string{
-		filepath.Join(dir, "harness.toml"),
-		filepath.Join(dir, ".harness", "config.toml"),
-	}
-	for _, p := range candidates {
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			return p
-		}
-	}
-	return ""
-}
+// HomeDir 返回 Releaf 专用的用户数据目录。
+func HomeDir(userHome string) string { return filepath.Join(userHome, ".releaf") }

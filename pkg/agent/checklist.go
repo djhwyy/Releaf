@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"strings"
 
-	"my-harness/pkg/llm"
-	"my-harness/pkg/task"
-	"my-harness/pkg/tool"
+	"github.com/djhwyy/Releaf/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/task"
+	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
 const checklistTool = "set_acceptance_checklist"

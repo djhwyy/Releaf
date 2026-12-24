@@ -1,6 +1,6 @@
 package agent
 
-import "my-harness/pkg/llm"
+import "github.com/djhwyy/Releaf/pkg/llm"
 
 const (
 	// EventUserMessage 表示一次 Run 接收到的用户输入。

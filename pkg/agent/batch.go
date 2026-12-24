@@ -4,8 +4,8 @@ import (
 	"context"
 	"sync"
 
-	"my-harness/pkg/llm"
-	"my-harness/pkg/tool"
+	"github.com/djhwyy/Releaf/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
 const batchGuidance = `同一轮发出的工具调用默认并行，harness 不设固定并发数；整批返回后才进入下一轮。回执按请求顺序展示，不代表执行顺序。模型负责判断依赖：独立调用放同一轮；B 依赖 A 的输出、成功或副作用，就先发 A，看到回执后下一轮再发 B。例如先加载工具再使用、先改文件再测试、同一 Node REPL 中先定义再引用，都要分轮。不要让多个工具或子 Agent 同时修改同一资源。context_edit（包括预览和恢复）必须是该轮唯一的工具调用，不能一次调用两次，否则整批拒绝。验收清单更新由运行时单独执行。`

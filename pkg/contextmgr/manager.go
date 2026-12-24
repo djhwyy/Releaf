@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"my-harness/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/llm"
 )
 
 // 引用从 1 开始。一组工具调用和全部返回共享一个引用，不能拆开编辑。

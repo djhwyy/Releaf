@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"my-harness/pkg/llm"
-	"my-harness/pkg/task"
+	"github.com/djhwyy/Releaf/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/task"
 )
 
 func TestTaskRejectsPrematureFinishAndResumes(t *testing.T) {

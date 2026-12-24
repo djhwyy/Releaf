@@ -8,7 +8,7 @@ import (
 	"time"
 	"unicode"
 
-	"my-harness/pkg/tool"
+	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
 // ToolPrefix 返回给定 MCP server 的工具名统一前缀。

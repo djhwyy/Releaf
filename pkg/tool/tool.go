@@ -18,7 +18,7 @@ type Result struct {
 	IsError bool   `json:"is_error,omitempty"`
 }
 
-// Tool 是 harness 可接入的最小工具接口。
+// Tool 是 Releaf 可接入的最小工具接口。
 type Tool interface {
 	Spec() Spec
 	Execute(ctx context.Context, args json.RawMessage) (Result, error)

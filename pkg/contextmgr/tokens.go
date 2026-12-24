@@ -1,6 +1,6 @@
 package contextmgr
 
-import "my-harness/pkg/llm"
+import "github.com/djhwyy/Releaf/pkg/llm"
 
 // EstimateTextTokens 粗略估算一段文本的 token 数。
 // 英文按约 4 字符/token，非 ASCII（中文等）按约 1.3 token/字符保守估算。

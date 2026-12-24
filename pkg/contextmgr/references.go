@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"my-harness/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/llm"
 )
 
 // 仅工具边界使用带前缀的引用；内部索引与会话快照格式保持不变。

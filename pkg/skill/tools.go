@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"my-harness/pkg/tool"
+	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
 // RegisterTools 把 list_skills 与 load_skill 注册进工具注册表。

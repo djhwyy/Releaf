@@ -15,7 +15,7 @@ const (
 	RoleTool      Role = "tool"
 )
 
-// Message 是 harness 内部统一的对话消息结构，字段语义与 OpenAI Chat Completions 对齐。
+// Message 是 Releaf 内部统一的对话消息结构，字段语义与 OpenAI Chat Completions 对齐。
 type Message struct {
 	Role             Role       `json:"role"`
 	Content          string     `json:"content,omitempty"`

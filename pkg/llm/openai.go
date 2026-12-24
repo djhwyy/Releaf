@@ -240,7 +240,7 @@ func (c *OpenAIClient) buildPayload(req *ChatRequest, stream bool) ([]byte, erro
 	}
 	wireMsgs := make([]wireMessage, 0, len(req.Messages))
 	for _, m := range req.Messages {
-		// ReasoningContent 仅用于 harness 内部展示与归档，不回传给模型接口。
+		// ReasoningContent 仅用于 Releaf 内部展示与归档，不回传给模型接口。
 		wm := wireMessage{
 			Role:       string(m.Role),
 			Content:    m.Content,

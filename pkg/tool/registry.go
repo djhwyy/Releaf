@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 
-	"my-harness/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/llm"
 )
 
 const (

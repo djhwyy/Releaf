@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"my-harness/pkg/agent"
-	"my-harness/pkg/contextmgr"
-	"my-harness/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/agent"
+	"github.com/djhwyy/Releaf/pkg/contextmgr"
+	"github.com/djhwyy/Releaf/pkg/llm"
 )
 
 func TestRecoveryFindsArchivedEvidenceWithoutImportingSearchTrail(t *testing.T) {

@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"my-harness/pkg/contextmgr"
-	"my-harness/pkg/llm"
-	"my-harness/pkg/tool"
+	"github.com/djhwyy/Releaf/pkg/contextmgr"
+	"github.com/djhwyy/Releaf/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
 func TestBatchOverlapsAndPreservesToolPairs(t *testing.T) {

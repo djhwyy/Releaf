@@ -16,17 +16,17 @@ import (
 	"syscall"
 	"time"
 
-	"my-harness/pkg/agent"
-	"my-harness/pkg/config"
-	"my-harness/pkg/contextmgr"
-	"my-harness/pkg/llm"
-	"my-harness/pkg/session"
-	"my-harness/pkg/skill"
-	"my-harness/pkg/subagent"
-	"my-harness/pkg/task"
-	"my-harness/pkg/tool"
-	"my-harness/pkg/tool/builtin"
-	"my-harness/pkg/tool/mcp"
+	"github.com/djhwyy/Releaf/pkg/agent"
+	"github.com/djhwyy/Releaf/pkg/config"
+	"github.com/djhwyy/Releaf/pkg/contextmgr"
+	"github.com/djhwyy/Releaf/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/session"
+	"github.com/djhwyy/Releaf/pkg/skill"
+	"github.com/djhwyy/Releaf/pkg/subagent"
+	"github.com/djhwyy/Releaf/pkg/task"
+	"github.com/djhwyy/Releaf/pkg/tool"
+	"github.com/djhwyy/Releaf/pkg/tool/builtin"
+	"github.com/djhwyy/Releaf/pkg/tool/mcp"
 )
 
 // cliFlags 保存命令行显式传入的参数；未显式传入的字段由 默认值 < 环境变量 < 配置文件 决定。
@@ -83,19 +83,19 @@ type runtimeConfig struct {
 
 func main() {
 	var flags cliFlags
-	flag.StringVar(&flags.configPath, "config", "", "TOML 配置文件路径（默认 ~/.my-harness/config.toml；也可用 HARNESS_CONFIG 指定）")
-	flag.StringVar(&flags.baseURL, "base-url", envOr("https://api.openai.com/v1", "HARNESS_BASE_URL", "OPENAI_BASE_URL"), "OpenAI 兼容接口的 Base URL（覆盖配置文件）")
-	flag.StringVar(&flags.apiKey, "api-key", "", "API Key（覆盖配置文件，也可用 HARNESS_API_KEY 或 OPENAI_API_KEY）")
-	flag.StringVar(&flags.model, "model", envOr("gpt-4o-mini", "HARNESS_MODEL", "OPENAI_MODEL"), "模型名称（覆盖配置文件）")
-	flag.StringVar(&flags.workdir, "workdir", "", "会话工作目录的父目录（默认 ~/.my-harness/workspaces；实际工作目录为 <父目录>/<session>）")
+	flag.StringVar(&flags.configPath, "config", "", "TOML 配置文件路径（默认 ~/.releaf/config.toml；也可用 RELEAF_CONFIG 指定）")
+	flag.StringVar(&flags.baseURL, "base-url", envOr("https://api.openai.com/v1", "RELEAF_BASE_URL", "OPENAI_BASE_URL"), "OpenAI 兼容接口的 Base URL（覆盖配置文件）")
+	flag.StringVar(&flags.apiKey, "api-key", "", "API Key（覆盖配置文件，也可用 RELEAF_API_KEY 或 OPENAI_API_KEY）")
+	flag.StringVar(&flags.model, "model", envOr("gpt-4o-mini", "RELEAF_MODEL", "OPENAI_MODEL"), "模型名称（覆盖配置文件）")
+	flag.StringVar(&flags.workdir, "workdir", "", "会话工作目录的父目录（默认 ~/.releaf/workspaces；实际工作目录为 <父目录>/<session>）")
 	flag.IntVar(&flags.maxTurns, "max-turns", agent.DefaultMaxTurns, "单次任务最大 agent loop 轮数（覆盖配置文件）")
 	flag.IntVar(&flags.autoCompactTokens, "auto-compact-tokens", agent.DefaultAutoCompactTokens, "自动压缩触发阈值（估算 token，负数关闭，0 使用默认值；覆盖配置文件）")
 	flag.BoolVar(&flags.stream, "stream", true, "是否使用流式模型调用（覆盖配置文件）")
 	flag.StringVar(&flags.system, "system", "", "自定义 system prompt（留空使用默认或配置文件中的设置）")
 	flag.StringVar(&flags.mcpConfig, "mcp-config", "", "兼容旧版的 MCP JSON 配置路径（JSON: {\"servers\":[...]}）；推荐使用 TOML 的 [mcp_servers]")
-	flag.StringVar(&flags.skillsDir, "skills-dir", "", "共享 skill 根目录（默认 ~/.my-harness/skills）")
+	flag.StringVar(&flags.skillsDir, "skills-dir", "", "共享 skill 根目录（默认 ~/.releaf/skills）")
 	flag.StringVar(&flags.sessionID, "session", "", "会话 ID；同名恢复，未指定时随机生成并持久化")
-	flag.StringVar(&flags.sessionDir, "session-dir", "", "会话持久化目录（默认 ~/.my-harness/sessions）")
+	flag.StringVar(&flags.sessionDir, "session-dir", "", "会话持久化目录（默认 ~/.releaf/sessions）")
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, "Releaf · 原文留存，按需翻页。\n用法: releaf [选项] [任务描述]\n\n示例: releaf -session notes \"继续上次的整理\"\n未提供任务描述时：终端进入交互模式，否则读取标准输入。\n\n参数（显式选项优先于配置文件）：\n")
 		flag.PrintDefaults()
@@ -133,11 +133,11 @@ func resolveRuntimeConfig(flags cliFlags, setFlags map[string]bool) (*runtimeCon
 	if err != nil {
 		return nil, err
 	}
-	home := filepath.Join(userHome, ".my-harness")
+	home := config.HomeDir(userHome)
 	rc := &runtimeConfig{
-		baseURL:               envOr("https://api.openai.com/v1", "HARNESS_BASE_URL", "OPENAI_BASE_URL"),
-		apiKey:                envOr("", "HARNESS_API_KEY", "OPENAI_API_KEY"),
-		model:                 envOr("gpt-4o-mini", "HARNESS_MODEL", "OPENAI_MODEL"),
+		baseURL:               envOr("https://api.openai.com/v1", "RELEAF_BASE_URL", "OPENAI_BASE_URL"),
+		apiKey:                envOr("", "RELEAF_API_KEY", "OPENAI_API_KEY"),
+		model:                 envOr("gpt-4o-mini", "RELEAF_MODEL", "OPENAI_MODEL"),
 		workdir:               filepath.Join(home, "workspaces"),
 		skillsDir:             filepath.Join(home, "skills"),
 		maxTurns:              agent.DefaultMaxTurns,
@@ -147,13 +147,13 @@ func resolveRuntimeConfig(flags cliFlags, setFlags map[string]bool) (*runtimeCon
 		sessionDir:            filepath.Join(home, "sessions"),
 	}
 
-	// 配置文件路径：显式 -config > HARNESS_CONFIG > 用户配置。
+	// 配置文件路径：显式 -config > RELEAF_CONFIG > 用户配置。
 	configPath := ""
 	if setFlags["config"] {
 		configPath = strings.TrimSpace(flags.configPath)
 	}
 	if configPath == "" {
-		configPath = strings.TrimSpace(os.Getenv("HARNESS_CONFIG"))
+		configPath = strings.TrimSpace(os.Getenv("RELEAF_CONFIG"))
 	}
 	if configPath == "" {
 		configPath = filepath.Join(home, "config.toml")

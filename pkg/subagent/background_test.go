@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"my-harness/pkg/agent"
-	"my-harness/pkg/llm"
-	"my-harness/pkg/tool"
+	"github.com/djhwyy/Releaf/pkg/agent"
+	"github.com/djhwyy/Releaf/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
 func TestBackgroundRecoveryAcrossParentTurns(t *testing.T) {

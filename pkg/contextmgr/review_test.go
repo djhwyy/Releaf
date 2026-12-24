@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"my-harness/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/llm"
 )
 
 func TestReviewReadsCurrentAndArchivedTaskEvidence(t *testing.T) {

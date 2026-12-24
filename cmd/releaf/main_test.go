@@ -7,16 +7,16 @@ import (
 	"testing"
 	"time"
 
-	"my-harness/pkg/tool/mcp"
+	"github.com/djhwyy/Releaf/pkg/tool/mcp"
 )
 
-func clearHarnessEnv(t *testing.T) {
+func clearReleafEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	for _, key := range []string{
-		"HARNESS_CONFIG", "HARNESS_BASE_URL", "OPENAI_BASE_URL",
-		"HARNESS_API_KEY", "OPENAI_API_KEY",
-		"HARNESS_MODEL", "OPENAI_MODEL",
+		"RELEAF_CONFIG", "RELEAF_BASE_URL", "OPENAI_BASE_URL",
+		"RELEAF_API_KEY", "OPENAI_API_KEY",
+		"RELEAF_MODEL", "OPENAI_MODEL",
 	} {
 		t.Setenv(key, "")
 	}
@@ -32,10 +32,10 @@ func writeTempFile(t *testing.T, name, content string) string {
 }
 
 func TestResolveRuntimeConfigPrecedence(t *testing.T) {
-	clearHarnessEnv(t)
+	clearReleafEnv(t)
 	t.Setenv("CFG_KEY", "sk-from-env")
 
-	configPath := writeTempFile(t, "harness.toml", `
+	configPath := writeTempFile(t, "config.toml", `
 model = "cfg-model"
 model_provider = "local"
 
@@ -162,9 +162,9 @@ token = "TICKETS_API_TOKEN"
 }
 
 func TestResolveRuntimeConfigEnvAndDefaults(t *testing.T) {
-	clearHarnessEnv(t)
+	clearReleafEnv(t)
 	t.Setenv("OPENAI_API_KEY", "sk-openai-env")
-	t.Setenv("HARNESS_MODEL", "env-model")
+	t.Setenv("RELEAF_MODEL", "env-model")
 
 	rc, err := resolveRuntimeConfig(cliFlags{}, map[string]bool{})
 	if err != nil {
@@ -173,14 +173,14 @@ func TestResolveRuntimeConfigEnvAndDefaults(t *testing.T) {
 	if rc.model != "env-model" || rc.apiKey != "sk-openai-env" {
 		t.Fatalf("env fallback = %q %q", rc.model, rc.apiKey)
 	}
-	home := filepath.Join(os.Getenv("HOME"), ".my-harness")
+	home := filepath.Join(os.Getenv("HOME"), ".releaf")
 	if rc.workdir != filepath.Join(home, "workspaces") || rc.maxTurns == 0 || rc.autoCompactTokens == 0 || rc.sessionDir != filepath.Join(home, "sessions") || rc.skillsDir != filepath.Join(home, "skills") || !rc.streaming {
 		t.Fatalf("defaults = %+v", rc)
 	}
 }
 
 func TestSessionWorkspaceIsolationAndResume(t *testing.T) {
-	clearHarnessEnv(t)
+	clearReleafEnv(t)
 	resolve := func(id string) (*runtimeConfig, string) {
 		t.Helper()
 		cfg, err := resolveRuntimeConfig(cliFlags{sessionID: id}, map[string]bool{"session": id != ""})
@@ -213,7 +213,7 @@ func TestSessionWorkspaceIsolationAndResume(t *testing.T) {
 }
 
 func TestResolveRuntimeConfigExplicitMissingFile(t *testing.T) {
-	clearHarnessEnv(t)
+	clearReleafEnv(t)
 	_, err := resolveRuntimeConfig(cliFlags{configPath: filepath.Join(t.TempDir(), "missing.toml")}, map[string]bool{"config": true})
 	if err == nil {
 		t.Fatal("显式指定不存在的配置文件应报错")
@@ -221,9 +221,9 @@ func TestResolveRuntimeConfigExplicitMissingFile(t *testing.T) {
 }
 
 func TestResolveRuntimeConfigViaEnvPath(t *testing.T) {
-	clearHarnessEnv(t)
+	clearReleafEnv(t)
 	path := writeTempFile(t, "custom.toml", "model = \"env-file-model\"\n")
-	t.Setenv("HARNESS_CONFIG", path)
+	t.Setenv("RELEAF_CONFIG", path)
 
 	rc, err := resolveRuntimeConfig(cliFlags{}, map[string]bool{})
 	if err != nil {
@@ -235,9 +235,9 @@ func TestResolveRuntimeConfigViaEnvPath(t *testing.T) {
 }
 
 func TestResolveAPIKeyDirectOverride(t *testing.T) {
-	clearHarnessEnv(t)
+	clearReleafEnv(t)
 	t.Setenv("CFG_KEY", "sk-from-env")
-	path := writeTempFile(t, "harness.toml", `
+	path := writeTempFile(t, "config.toml", `
 [model_providers.local]
 base_url = "http://cfg/v1"
 api_key = "sk-direct"
@@ -253,9 +253,9 @@ api_key_env = "CFG_KEY"
 }
 
 func TestResolveAPIKeyFile(t *testing.T) {
-	clearHarnessEnv(t)
+	clearReleafEnv(t)
 	authPath := writeTempFile(t, "auth.json", `{"OPENAI_API_KEY":"sk-file-key"}`)
-	path := writeTempFile(t, "harness.toml", `
+	path := writeTempFile(t, "config.toml", `
 [model_providers.local]
 base_url = "http://cfg/v1"
 api_key_file = "`+authPath+`"

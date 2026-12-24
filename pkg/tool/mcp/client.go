@@ -1,5 +1,5 @@
 // Package mcp 提供一个轻量的 MCP（Model Context Protocol）stdio 客户端，
-// 用于把外部 MCP server 暴露的工具接入 harness 的工具注册表。
+// 用于把外部 MCP server 暴露的工具接入 Releaf 的工具注册表。
 package mcp
 
 import (
@@ -181,7 +181,7 @@ func (c *Client) initialize(ctx context.Context) error {
 		"protocolVersion": protocolVersion,
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
-			"name":    "my-harness",
+			"name":    "releaf",
 			"version": "0.1.0",
 		},
 	}

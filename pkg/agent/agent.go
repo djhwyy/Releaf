@@ -1,4 +1,4 @@
-// Package agent 实现 harness 的核心 agent loop：
+// Package agent 实现 Releaf 的核心 agent loop：
 // 模型调用 -> 工具执行 -> 上下文更新 -> 下一轮，直到模型给出最终回复或达到最大轮数。
 package agent
 
@@ -11,10 +11,10 @@ import (
 	"sync"
 	"time"
 
-	"my-harness/pkg/contextmgr"
-	"my-harness/pkg/llm"
-	"my-harness/pkg/task"
-	"my-harness/pkg/tool"
+	"github.com/djhwyy/Releaf/pkg/contextmgr"
+	"github.com/djhwyy/Releaf/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/task"
+	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
 const (

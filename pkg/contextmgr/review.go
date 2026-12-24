@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"my-harness/pkg/llm"
-	"my-harness/pkg/tool"
+	"github.com/djhwyy/Releaf/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
 func (m *Manager) NextRef() int { return len(m.records) + 1 }

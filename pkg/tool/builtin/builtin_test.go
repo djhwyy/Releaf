@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"my-harness/pkg/tool"
+	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
 func newTestRegistry(t *testing.T) (*tool.Registry, string) {

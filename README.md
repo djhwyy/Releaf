@@ -11,18 +11,18 @@ Releaf 是一个用 Go 编写的本地 Agent harness。它让模型自己决定�
 需要 Go 1.24 或更高版本，以及可用的模型服务。从项目根目录构建：
 
 ```bash
-go build -o ./releaf ./cmd/harness
+go build -o ./releaf ./cmd/releaf
 ./releaf -h
 ```
 
-已有 `~/.my-harness/config.toml` 的用户可以直接沿用原模型、Skills、MCP 和会话。首次配置见 [CLI 指南：连接模型](docs/cli.md#连接模型)。
+Releaf 的配置、Skills 和会话默认保存在 `~/.releaf/`。首次配置见 [CLI 指南：连接模型](docs/cli.md#连接模型)；旧安装见[迁移说明](docs/cli.md#从旧名称迁移)。
 
 ```bash
 ./releaf -session notes "在工作目录创建 notes.md，写下三个待讨论的问题。"
 ./releaf -session notes "继续，把第二个问题展开。"
 ```
 
-两次调用共用 `~/.my-harness/workspaces/notes/`，第二次还会恢复上次整理后的工作视图。省略 `-session` 且未在配置中指定会话时，每次启动都会创建一个随机 ID 和独立工作目录。直接运行 `./releaf` 可在终端进入交互模式。
+两次调用共用 `~/.releaf/workspaces/notes/`，第二次还会恢复上次整理后的工作视图。省略 `-session` 且未在配置中指定会话时，每次启动都会创建一个随机 ID 和独立工作目录。直接运行 `./releaf` 可在终端进入交互模式。
 
 ## 上下文如何工作
 

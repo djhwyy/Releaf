@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"my-harness/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/llm"
 )
 
 func TestLargeResultRoundTrip(t *testing.T) {

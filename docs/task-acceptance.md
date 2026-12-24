@@ -13,7 +13,7 @@ review = "independent"
 
 每次独立审查最多调用模型 100 轮，与主任务轮数分开计。前 99 轮可查证，每轮都提示剩余预算，已有充分证据可立即判定。第 100 轮不再提供或执行工具，只允许依据已有证据给结论；证据不足可以返回 `blocked` 并说明缺什么。模型调用失败、输出无效仍可能导致审查未完成。
 
-可用 `jq -c 'select(.agent_type == "independent_review")' ~/.my-harness/sessions/my-task.jsonl` 查看会话 `my-task` 的审查轨迹。每次审查有独立的 `agent_id`，`parent_turn` 是触发验收的主任务轮次，`turn` 是审查内部轮次。工具事件记录调用参数和截短的结果；`review_end` 给出总轮数、最终状态及原因。旧日志不会被补写。
+可用 `jq -c 'select(.agent_type == "independent_review")' ~/.releaf/sessions/my-task.jsonl` 查看会话 `my-task` 的审查轨迹。每次审查有独立的 `agent_id`，`parent_turn` 是触发验收的主任务轮次，`turn` 是审查内部轮次。工具事件记录调用参数和截短的结果；`review_end` 给出总轮数、最终状态及原因。旧日志不会被补写。
 
 若只需要机械验收，可使用以下配置，也可将命令加入上述同一个 `[task]` 表：
 

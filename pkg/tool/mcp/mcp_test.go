@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"my-harness/pkg/tool"
+	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
 // TestMCPHelperProcess 在子进程中被拉起，充当一个最小 MCP stdio server。

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"unicode/utf8"
 
-	"my-harness/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/llm"
 )
 
 // 按字节控制单条回执；最大回读页（4000 个 Unicode 字符）也能直接进入工作视图。

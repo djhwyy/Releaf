@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"my-harness/pkg/tool"
+	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
 func writeFile(t *testing.T, path, content string) {

@@ -4,11 +4,11 @@
 releaf [选项] [任务描述]
 ```
 
-从源码构建：`go build -o ./releaf ./cmd/harness`。下文用 `./releaf` 表示当前目录的可执行文件；也可以用 `go run ./cmd/harness` 替代。**选项放在任务描述之前。** `./releaf -h` 显示当前版本的帮助，无需模型凭据。
+从源码构建：`go build -o ./releaf ./cmd/releaf`。下文用 `./releaf` 表示当前目录的可执行文件；也可以用 `go run ./cmd/releaf` 替代。**选项放在任务描述之前。** `./releaf -h` 显示当前版本的帮助，无需模型凭据。
 
 ## 连接模型
 
-Releaf 默认读取 `~/.my-harness/config.toml`。已有配置无需迁移。首次使用 OpenAI 默认端点时，可以直接使用已设置的 `OPENAI_API_KEY`；默认模型为 `gpt-4o-mini`。使用其他兼容服务时，例如下面的 TOML（将占位值替换为实际配置）：
+Releaf 默认读取 `~/.releaf/config.toml`。首次使用 OpenAI 默认端点时，可以直接使用已设置的 `OPENAI_API_KEY`；默认模型为 `gpt-4o-mini`。使用其他兼容服务时，例如下面的 TOML（将占位值替换为实际配置）：
 
 ```toml
 model = "<服务提供的模型名>"
@@ -20,7 +20,7 @@ wire_api = "responses"          # 或 "chat_completions"，按服务支持选择
 api_key_env = "RELEAF_MODEL_KEY"
 ```
 
-将密钥放入 `RELEAF_MODEL_KEY` 环境变量。这里的变量名由 `api_key_env` 指定，并非 Releaf 的固定名称。配置文件位置按 `-config`、`HARNESS_CONFIG`、默认路径的顺序选择，不自动加载启动目录的 `harness.toml`。运行参数以显式命令行选项优先，其次是 TOML，再是环境变量和内置默认值。
+将密钥放入 `RELEAF_MODEL_KEY` 环境变量。这里的变量名由 `api_key_env` 指定，并非 Releaf 的固定名称。配置文件位置按 `-config`、`RELEAF_CONFIG`、默认路径的顺序选择，不自动加载启动目录的 `harness.toml`。运行参数以显式命令行选项优先，其次是 TOML，再是环境变量和内置默认值。
 
 ## 由宿主提供 MCP 参数
 
@@ -50,11 +50,11 @@ printf '%s\n' '把这段文字改成一句话：我们计划在下周进行发�
 
 | 路径 | 内容 |
 |---|---|
-| `~/.my-harness/config.toml` | 模型、Agent、MCP 和任务验收配置 |
-| `~/.my-harness/skills/` | 会话共用的 Skills |
-| `~/.my-harness/workspaces/<ID>/` | 会话文件和交付物 |
-| `~/.my-harness/sessions/<ID>.state.json` | 用于恢复的原始记录、工作视图及任务状态 |
-| `~/.my-harness/sessions/<ID>.jsonl` | 用于复盘的事件流，包括工具和子 Agent 事件 |
+| `~/.releaf/config.toml` | 模型、Agent、MCP 和任务验收配置 |
+| `~/.releaf/skills/` | 会话共用的 Skills |
+| `~/.releaf/workspaces/<ID>/` | 会话文件和交付物 |
+| `~/.releaf/sessions/<ID>.state.json` | 用于恢复的原始记录、工作视图及任务状态 |
+| `~/.releaf/sessions/<ID>.jsonl` | 用于复盘的事件流，包括工具和子 Agent 事件 |
 
 `-workdir` 指定**父目录**。例如 `./releaf -workdir ./runs -session demo "查看工作目录"` 的实际工具目录是 `./runs/demo/`。恢复时要沿用相同的工作目录父路径、会话存储路径和 ID；快照不会重建被移动或删除的文件。独立工作目录也不是系统沙箱：bash 仍以当前用户的权限运行。
 
@@ -73,18 +73,24 @@ printf '%s\n' '把这段文字改成一句话：我们计划在下周进行发�
 | 选项 | 用途与默认值 |
 |---|---|
 | `-h` | 打印帮助并退出。 |
-| `-config PATH` | 指定 TOML，默认 `~/.my-harness/config.toml`。 |
-| `-base-url URL` | 模型接口地址，默认 `https://api.openai.com/v1`。环境变量 `HARNESS_BASE_URL` 或 `OPENAI_BASE_URL`。 |
-| `-model NAME` | 模型名，默认 `gpt-4o-mini`。环境变量 `HARNESS_MODEL` 或 `OPENAI_MODEL`。 |
-| `-api-key KEY` | 显式指定密钥。通常使用 `HARNESS_API_KEY`、`OPENAI_API_KEY` 或 provider 的 `api_key_env`，避免把密钥写入命令历史。 |
+| `-config PATH` | 指定 TOML，默认 `~/.releaf/config.toml`。 |
+| `-base-url URL` | 模型接口地址，默认 `https://api.openai.com/v1`。环境变量 `RELEAF_BASE_URL` 或 `OPENAI_BASE_URL`。 |
+| `-model NAME` | 模型名，默认 `gpt-4o-mini`。环境变量 `RELEAF_MODEL` 或 `OPENAI_MODEL`。 |
+| `-api-key KEY` | 显式指定密钥。通常使用 `RELEAF_API_KEY`、`OPENAI_API_KEY` 或 provider 的 `api_key_env`，避免把密钥写入命令历史。 |
 | `-session ID` | 新建或恢复命名会话。省略时使用 `[agent].session`；两处均未设置则随机生成。 |
-| `-workdir DIR` | 会话工作目录的父目录，默认 `~/.my-harness/workspaces`。 |
-| `-session-dir DIR` | 快照和事件日志目录，默认 `~/.my-harness/sessions`。 |
-| `-skills-dir DIR` | Skills 根目录，默认 `~/.my-harness/skills`。 |
+| `-workdir DIR` | 会话工作目录的父目录，默认 `~/.releaf/workspaces`。 |
+| `-session-dir DIR` | 快照和事件日志目录，默认 `~/.releaf/sessions`。 |
+| `-skills-dir DIR` | Skills 根目录，默认 `~/.releaf/skills`。 |
 | `-max-turns N` | 每次运行的最大模型轮数，默认 `50`。 |
 | `-auto-compact-tokens N` | 自动压缩触发阈值，默认估算 `100000` tokens。`0` 使用内置默认值，负数关闭自动压缩；主动编辑仍可用。 |
 | `-stream=false` | 关闭流式模型调用；默认 `true`。布尔值用等号传入。 |
 | `-system TEXT` | 自定义系统提示词。未设置时使用配置或默认提示。 |
 | `-mcp-config PATH` | 读取兼容旧格式的 MCP JSON（`{"servers":[...]}`）；新配置推荐使用 TOML 的 `[mcp_servers.<名称>]`。 |
 
-若要让独立审查者判断本次任务是否完成，在 TOML 添加 `[task]` 并设置 `review = "independent"`，详见[结束验收](task-acceptance.md)。早期项目如仍使用仓库内的 `harness.toml` 和 `.harness/`，可将配置移至用户目录的 `config.toml`，移除旧的 `workdir = "."`，并将 `skills/`、`sessions/` 分别移到上表对应位置。
+若要让独立审查者判断本次任务是否完成，在 TOML 添加 `[task]` 并设置 `review = "independent"`，详见[结束验收](task-acceptance.md)。
+
+## 从旧名称迁移
+
+退出旧版进程。如果数据仍在 `~/.my-harness/` 且新目录不存在，可执行 `mv ~/.my-harness ~/.releaf`。若两处都有数据，先备份并核对同名会话，再分别合并配置、Skills、会话文件和工作目录，不要覆盖。快照格式未变；历史记录中的原始路径保留原样。若配置显式指定过旧绝对路径，应相应更新。
+
+将启动脚本里的 `HARNESS_CONFIG`、`HARNESS_MODEL`、`HARNESS_BASE_URL`、`HARNESS_API_KEY` 改为对应的 `RELEAF_*`。新版不会自动读取旧变量或旧目录；通用 `OPENAI_*` 和配置中显式指定的凭据变量仍可用。源码入口改为 `./cmd/releaf`。
