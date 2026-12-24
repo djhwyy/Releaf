@@ -47,6 +47,7 @@ type cliFlags struct {
 }
 
 type mcpServerEntry struct {
+	hiddenParams   map[string]map[string]string
 	config         mcp.ServerConfig
 	deferred       bool
 	startupTimeout time.Duration
@@ -311,7 +312,12 @@ func applyFileConfig(rc *runtimeConfig, fileCfg *config.File) error {
 	sort.Strings(names)
 	for _, name := range names {
 		s := fileCfg.MCPServers[name]
+		hidden := make(map[string]map[string]string, len(s.Tools))
+		for n, t := range s.Tools {
+			hidden[n] = t.HiddenParams
+		}
 		rc.mcpServers = append(rc.mcpServers, mcpServerEntry{
+			hiddenParams: hidden,
 			config: mcp.ServerConfig{
 				Name:    name,
 				Command: s.Command,
@@ -436,7 +442,7 @@ func run(cfg *runtimeConfig, prompt string) error {
 		}
 		mcpClients = append(mcpClients, c)
 		before := len(reg.Specs())
-		opts := mcp.RegisterOptions{Deferred: entry.deferred, ToolTimeout: entry.toolTimeout}
+		opts := mcp.RegisterOptions{Deferred: entry.deferred, ToolTimeout: entry.toolTimeout, HiddenParams: entry.hiddenParams}
 		if err := mcp.RegisterToolsWithOptions(context.Background(), reg, c, entry.config.Name, opts); err != nil {
 			fmt.Fprintf(os.Stderr, "[MCP] server %s 获取工具列表失败，已跳过：%v\n", entry.config.Name, err)
 			continue

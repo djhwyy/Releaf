@@ -42,8 +42,9 @@ func sanitizeToolName(s string) string {
 
 // RegisterOptions 控制 MCP 工具注册方式与单次工具调用超时。
 type RegisterOptions struct {
-	Deferred    bool
-	ToolTimeout time.Duration
+	HiddenParams map[string]map[string]string // MCP 原始工具名 -> 顶层字段 -> 宿主环境变量
+	Deferred     bool
+	ToolTimeout  time.Duration
 }
 
 // RegisterTools 把 MCP server 暴露的工具注册进 registry；deferred=true 时作为按需加载工具注册。
@@ -58,12 +59,31 @@ func RegisterToolsWithOptions(ctx context.Context, reg *tool.Registry, client *C
 		return fmt.Errorf("获取 MCP server %s 的工具列表失败: %w", serverName, err)
 	}
 	prefix := ToolPrefix(serverName)
+	plans := make(map[string]*hiddenPlan, len(opts.HiddenParams))
+	for _, info := range infos {
+		if fields, ok := opts.HiddenParams[info.Name]; ok {
+			plan, err := newHiddenPlan(info.InputSchema, fields)
+			if err != nil {
+				return fmt.Errorf("MCP %s.%s hidden_params: %w", serverName, info.Name, err)
+			}
+			plans[info.Name] = plan
+		}
+	}
+	for name := range opts.HiddenParams {
+		if plans[name] == nil {
+			return fmt.Errorf("MCP %s 没有配置 hidden_params 的工具 %q", serverName, name)
+		}
+	}
 	for _, info := range infos {
 		info := info
 		name := prefix + sanitizeToolName(info.Name)
 		schema := info.InputSchema
 		if len(schema) == 0 || strings.TrimSpace(string(schema)) == "null" {
 			schema = tool.ObjectSchema(map[string]any{})
+		}
+		plan := plans[info.Name]
+		if plan != nil {
+			schema = plan.public
 		}
 		desc := strings.TrimSpace(info.Description)
 		if desc == "" {
@@ -76,6 +96,13 @@ func RegisterToolsWithOptions(ctx context.Context, reg *tool.Registry, client *C
 			Description: desc,
 			Parameters:  schema,
 		}, func(ctx context.Context, args json.RawMessage) (tool.Result, error) {
+			if plan != nil {
+				executionArgs, err := plan.inject(args)
+				if err != nil {
+					return tool.Result{}, err
+				}
+				args = executionArgs
+			}
 			if opts.ToolTimeout > 0 {
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithTimeout(ctx, opts.ToolTimeout)

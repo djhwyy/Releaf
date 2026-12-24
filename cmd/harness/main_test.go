@@ -146,6 +146,21 @@ A = "1"
 	}
 }
 
+func TestResolveHiddenMCPParams(t *testing.T) {
+	path := writeTempFile(t, "config.toml", `[mcp_servers.tickets]
+command = "test-server"
+[mcp_servers.tickets.tools.get_ticket.hidden_params]
+token = "TICKETS_API_TOKEN"
+`)
+	cfg, err := resolveRuntimeConfig(cliFlags{configPath: path}, map[string]bool{"config": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.mcpServers) != 1 || cfg.mcpServers[0].hiddenParams["get_ticket"]["token"] != "TICKETS_API_TOKEN" {
+		t.Fatal("hidden parameter mapping did not reach MCP runtime")
+	}
+}
+
 func TestResolveRuntimeConfigEnvAndDefaults(t *testing.T) {
 	clearHarnessEnv(t)
 	t.Setenv("OPENAI_API_KEY", "sk-openai-env")

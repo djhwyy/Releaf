@@ -22,6 +22,19 @@ api_key_env = "RELEAF_MODEL_KEY"
 
 将密钥放入 `RELEAF_MODEL_KEY` 环境变量。这里的变量名由 `api_key_env` 指定，并非 Releaf 的固定名称。配置文件位置按 `-config`、`HARNESS_CONFIG`、默认路径的顺序选择，不自动加载启动目录的 `harness.toml`。运行参数以显式命令行选项优先，其次是 TOML，再是环境变量和内置默认值。
 
+## 由宿主提供 MCP 参数
+
+在对应 MCP 服务下，按服务端公布的**原始工具名**配置顶层字段到环境变量名的映射。例如已配置 `tickets` 服务，且它提供 `get_ticket`：
+
+```toml
+[mcp_servers.tickets.tools.get_ticket.hidden_params]
+token = "TICKETS_API_TOKEN"
+```
+
+从启动 Releaf 的环境导出 `TICKETS_API_TOKEN`。模型看到的工具定义移除了 `token`，只需提交 `{"ticket_id":"T123"}`。每次执行时 Releaf 读取环境变量，补全副本并按原始 JSON Schema 校验。模型显式传入隐藏字段会被拒绝。缺少必填隐藏字段的环境值会报配置错误；可选字段的环境值未设置或为空则保持省略。未映射的字段不会从环境变量补齐。
+
+映射要求工具采用带 `properties` 的对象 schema，隐藏字段是直接声明单一 `type` 的顶层属性。字符串原样传入，其他类型的环境值按 JSON 解析；不支持需要重写顶层组合条件的 schema 或外部引用。会话中的调用参数仍是模型原始输出。**工具回执（包括服务端错误消息）保持原样，如果服务回显凭据，回显也可能进入模型上下文和日志。**
+
 ## 输入任务与恢复会话
 
 ```bash

@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -129,14 +130,21 @@ type AgentConfig struct {
 
 // MCPServer 是 [mcp_servers.<name>] 表。
 type MCPServer struct {
-	Command           string            `toml:"command"`
-	Args              []string          `toml:"args"`
-	Env               map[string]string `toml:"env"`
-	Dir               string            `toml:"dir"`
-	Deferred          bool              `toml:"deferred"`
-	StartupTimeoutSec int               `toml:"startup_timeout_sec"`
-	ToolTimeoutSec    int               `toml:"tool_timeout_sec"`
+	Tools             map[string]MCPToolConfig `toml:"tools"`
+	Command           string                   `toml:"command"`
+	Args              []string                 `toml:"args"`
+	Env               map[string]string        `toml:"env"`
+	Dir               string                   `toml:"dir"`
+	Deferred          bool                     `toml:"deferred"`
+	StartupTimeoutSec int                      `toml:"startup_timeout_sec"`
+	ToolTimeoutSec    int                      `toml:"tool_timeout_sec"`
 }
+
+type MCPToolConfig struct {
+	HiddenParams map[string]string `toml:"hidden_params"`
+}
+
+var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // EnvList 把 env 映射转换为按 key 排序的 "K=V" 列表。
 func (m MCPServer) EnvList() []string {
@@ -293,6 +301,16 @@ func (f *File) Validate() error {
 	for name, s := range f.MCPServers {
 		if strings.TrimSpace(name) == "" {
 			return fmt.Errorf("mcp_servers 中存在空名称")
+		}
+		for toolName, t := range s.Tools {
+			if strings.TrimSpace(toolName) == "" || len(t.HiddenParams) == 0 {
+				return fmt.Errorf("mcp_servers.%s.tools 需要工具名和非空 hidden_params", name)
+			}
+			for field, env := range t.HiddenParams {
+				if strings.TrimSpace(field) == "" || !envNamePattern.MatchString(env) {
+					return fmt.Errorf("mcp_servers.%s.tools.%s.hidden_params 的字段或环境变量名无效", name, toolName)
+				}
+			}
 		}
 		if strings.TrimSpace(s.Command) == "" {
 			return fmt.Errorf("mcp_servers.%s 缺少 command", name)
