@@ -1,0 +1,203 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestResponsesClientChatToolCall(t *testing.T) {
+	var gotPath, gotAuth, gotAgent string
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		gotAgent = r.Header.Get("agent-name")
+		data, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(data, &gotBody); err != nil {
+			t.Errorf("request body invalid: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"status":"completed",
+			"output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"bash","arguments":"{\"command\":\"echo hi\"}"}],
+			"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}
+		}`))
+	}))
+	defer srv.Close()
+
+	client := NewOpenAIClient(OpenAIConfig{
+		BaseURL:      srv.URL + "/v1",
+		APIKey:       "sk-test",
+		Model:        "gpt-test",
+		WireAPI:      "responses",
+		ExtraHeaders: map[string]string{"agent-name": "test-agent"},
+	})
+	resp, err := client.Chat(context.Background(), &ChatRequest{
+		Messages: []Message{
+			{Role: RoleSystem, Content: "sys prompt"},
+			{Role: RoleUser, Content: "hi"},
+		},
+		Tools: []ToolSpec{{Name: "bash", Description: "run", Parameters: json.RawMessage(`{"type":"object","properties":{}}`)}},
+	})
+	if err != nil {
+		t.Fatalf("Chat error: %v", err)
+	}
+	if gotPath != "/v1/responses" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	if gotAuth != "Bearer sk-test" || gotAgent != "test-agent" {
+		t.Fatalf("headers auth=%q agent=%q", gotAuth, gotAgent)
+	}
+	if gotBody["instructions"] != "sys prompt" {
+		t.Fatalf("instructions = %v", gotBody["instructions"])
+	}
+	tools, ok := gotBody["tools"].([]any)
+	if !ok || len(tools) != 1 {
+		t.Fatalf("tools = %#v", gotBody["tools"])
+	}
+	tool := tools[0].(map[string]any)
+	if tool["strict"] != false {
+		t.Fatalf("Responses 工具必须显式发送 strict:false，实际为 %#v", tool["strict"])
+	}
+	if tool["type"] != "function" || tool["name"] != "bash" || tool["description"] != "run" {
+		t.Fatalf("tool = %#v", tool)
+	}
+	if len(resp.Message.ToolCalls) != 1 || resp.Message.ToolCalls[0].ID != "call_1" || resp.Message.ToolCalls[0].Function.Name != "bash" || resp.Message.ToolCalls[0].Function.Arguments != `{"command":"echo hi"}` {
+		t.Fatalf("tool calls = %+v", resp.Message.ToolCalls)
+	}
+	if resp.FinishReason != "tool_calls" || resp.Usage.TotalTokens != 15 {
+		t.Fatalf("resp = %+v", resp)
+	}
+}
+
+func TestResponsesClientFollowupInputMapping(t *testing.T) {
+	var input []any
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(data, &body)
+		if raw, ok := body["input"].([]any); ok {
+			input = raw
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}`))
+	}))
+	defer srv.Close()
+
+	client := NewOpenAIClient(OpenAIConfig{BaseURL: srv.URL + "/v1", Model: "gpt-test", WireAPI: "responses"})
+	resp, err := client.Chat(context.Background(), &ChatRequest{
+		Messages: []Message{
+			{Role: RoleSystem, Content: "sys"},
+			{Role: RoleUser, Content: "question"},
+			{Role: RoleAssistant, ToolCalls: []ToolCall{{ID: "call_1", Function: FunctionCall{Name: "bash", Arguments: `{"command":"ls"}`}}}},
+			{Role: RoleTool, ToolCallID: "call_1", Content: "file-a"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Chat error: %v", err)
+	}
+	if resp.Message.Content != "done" {
+		t.Fatalf("content = %q", resp.Message.Content)
+	}
+	if len(input) != 3 {
+		t.Fatalf("input items = %d: %#v", len(input), input)
+	}
+	callItem := input[1].(map[string]any)
+	if callItem["type"] != "function_call" || callItem["call_id"] != "call_1" || callItem["name"] != "bash" || callItem["arguments"] != `{"command":"ls"}` {
+		t.Fatalf("function_call item = %#v", callItem)
+	}
+	outItem := input[2].(map[string]any)
+	if outItem["type"] != "function_call_output" || outItem["call_id"] != "call_1" || outItem["output"] != "file-a" {
+		t.Fatalf("function_call_output item = %#v", outItem)
+	}
+	userItem := input[0].(map[string]any)
+	if userItem["type"] != "message" || userItem["role"] != "user" {
+		t.Fatalf("user item = %#v", userItem)
+	}
+}
+
+func TestResponsesClientStream(t *testing.T) {
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(data, &body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		sse := strings.Join([]string{
+			"event: response.output_item.added",
+			`data: {"type":"response.output_item.added","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"bash","arguments":""},"output_index":0}`,
+			"event: response.function_call_arguments.delta",
+			`data: {"type":"response.function_call_arguments.delta","delta":"{\"command\":","item_id":"fc_1","output_index":0}`,
+			"event: response.function_call_arguments.delta",
+			`data: {"type":"response.function_call_arguments.delta","delta":"\"echo hi\"}","item_id":"fc_1","output_index":0}`,
+			"event: response.output_item.done",
+			`data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"bash","arguments":"{\"command\":\"echo hi\"}"},"output_index":0}`,
+			"event: response.completed",
+			`data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"bash","arguments":"{\"command\":\"echo hi\"}"}],"usage":{"input_tokens":20,"output_tokens":6,"total_tokens":26}}}`,
+			"data: [DONE]",
+			"",
+		}, "\n")
+		_, _ = w.Write([]byte(sse))
+	}))
+	defer srv.Close()
+
+	client := NewOpenAIClient(OpenAIConfig{BaseURL: srv.URL + "/v1", Model: "gpt-test", WireAPI: "responses"})
+	resp, err := client.StreamChat(context.Background(), &ChatRequest{
+		Messages: []Message{{Role: RoleSystem, Content: "sys"}, {Role: RoleUser, Content: "hi"}},
+	}, func(StreamDelta) {})
+	if err != nil {
+		t.Fatalf("StreamChat error: %v", err)
+	}
+	if body["stream"] != true {
+		t.Fatalf("stream = %v", body["stream"])
+	}
+	if len(resp.Message.ToolCalls) != 1 {
+		t.Fatalf("tool calls = %+v", resp.Message.ToolCalls)
+	}
+	tc := resp.Message.ToolCalls[0]
+	if tc.ID != "call_1" || tc.Function.Name != "bash" || tc.Function.Arguments != `{"command":"echo hi"}` {
+		t.Fatalf("tool call = %+v", tc)
+	}
+	if resp.Usage.TotalTokens != 26 {
+		t.Fatalf("usage = %+v", resp.Usage)
+	}
+}
+
+func TestResponsesClientStreamText(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		sse := strings.Join([]string{
+			"event: response.output_text.delta",
+			`data: {"type":"response.output_text.delta","delta":"你"}`,
+			"event: response.output_text.delta",
+			`data: {"type":"response.output_text.delta","delta":"好"}`,
+			"event: response.completed",
+			`data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"你好"}]}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}`,
+			"data: [DONE]",
+			"",
+		}, "\n")
+		_, _ = w.Write([]byte(sse))
+	}))
+	defer srv.Close()
+
+	client := NewOpenAIClient(OpenAIConfig{BaseURL: srv.URL + "/v1", Model: "gpt-test", WireAPI: "responses"})
+	var deltas []string
+	resp, err := client.StreamChat(context.Background(), &ChatRequest{
+		Messages: []Message{{Role: RoleUser, Content: "say hi"}},
+	}, func(d StreamDelta) {
+		deltas = append(deltas, d.Content)
+	})
+	if err != nil {
+		t.Fatalf("StreamChat error: %v", err)
+	}
+	if strings.Join(deltas, "") != "你好" {
+		t.Fatalf("deltas = %v", deltas)
+	}
+	if resp.Message.Content != "你好" || resp.Usage.PromptTokens != 3 || resp.Usage.CompletionTokens != 2 {
+		t.Fatalf("resp = %+v", resp)
+	}
+}

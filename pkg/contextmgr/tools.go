@@ -1,0 +1,168 @@
+package contextmgr
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"my-harness/pkg/llm"
+	"my-harness/pkg/tool"
+)
+
+const Guidance = `你决定下一轮需要看到哪些证据。收到用户纠正、原假设被证伪或切换阶段时，判断：留下这些记录会帮助下一步，还是容易让你误用旧结论？后者应主动整理，不用等自动压缩；视图仍清楚就直接推进，不必按轮数整理。
+- 用户原话始终保留，以最新纠正为准。区分“以后不要再做”与“此前的证据不适用”。例如用户要求以新克隆的仓库为准，旧副本的正文容易与新证据混淆：可记下旧来源、为何不采用和接下来以什么为准，再移出旧正文。仍有效的约束、反例或失败原因不要一并丢掉。
+- 已知 rN 就用 context_read 核对所需片段；未知引用用 context_inspect 搜关键词，照抄返回的 rN。大回执默认只显示预览，可按 ref、result 分页读原文。只为核对一次不必 include；只有后续需要反复直接看到的记录才 include 固定，大回执固定后仍是预览。
+- 优先局部 context_edit：exclude 只移出工作视图，归档原文仍可回查。一个 rN 可能包含同批多个回执，不能只 exclude 其中一项。若长结果中仅几项有用，先核对同组其他回执；可在一次编辑中用 summary 保留关键原话、数值及其来源（rN，必要时注明 result 序号），再 exclude 整组。若同组还有必须直接看到的原始证据，就保留该组。摘要是你的笔记，请区分观测与推断。
+- 只有当前视图大部分都已不适用时才考虑 base="fresh"，用 include 留下关键证据，用 summary 交代未解决的问题和下一步。大幅编辑可先 preview=true；看到预览再决定是否提交。context_edit 必须单独调用。核对编辑回执，误选可用 restore 指定编辑前的 vN；恢复视图不撤销外部操作。`
+
+func ToolNames() []string { return []string{"context_inspect", "context_read", "context_edit"} }
+
+func bind[T any](spec tool.Spec, fn func(T) (string, error)) tool.Tool {
+	return tool.NewFuncTool(spec, func(_ context.Context, raw json.RawMessage) (tool.Result, error) {
+		var a T
+		d := json.NewDecoder(bytes.NewReader(raw))
+		d.DisallowUnknownFields()
+		if err := d.Decode(&a); err != nil {
+			return tool.Result{}, err
+		}
+		s, err := fn(a)
+		return tool.TextResult(s), err
+	})
+}
+func Tools(m *Manager) []tool.Tool {
+	return append(m.historyReaders("context_"), bind(tool.Spec{Name: "context_edit", Description: "调用 context_edit 时，它必须是本轮唯一的工具调用（含预览和恢复）；同轮重复调用或与其他工具混用，整批都不会执行。原子编辑下一轮的工作视图；工具调用与全部结果成组保留。用户消息及正在执行的工具轮不能移除。回执给出本次编辑之前的版本号。", Parameters: tool.ObjectSchema(map[string]any{
+		"base":    map[string]any{"type": "string", "enum": []string{"current", "fresh"}, "description": "默认在现有视图修改；fresh 从用户原话开始重组"},
+		"include": tool.ArrayProp("原样保留的记录号，例如 r18", "string"), "exclude": tool.ArrayProp("整组移出的记录号，例如 r21", "string"),
+		"summary": tool.StringProp("可选：以助手笔记记录结论、失败证据与下一步"), "restore": tool.StringProp("恢复编辑前版本，例如 v3；保留后来的用户消息"), "preview": tool.BoolProp("只预览差异，不提交编辑"),
+	})}, m.editTool))
+}
+
+// RecoveryTools exposes only closed parent records while synchronous delegation
+// keeps the parent view stable. References retain the parent's numbering.
+func (m *Manager) RecoveryTools() []tool.Tool { return m.historyReaders("parent_") }
+
+func (m *Manager) historyReaders(prefix string) []tool.Tool {
+	return []tool.Tool{
+		bind(tool.Spec{Name: prefix + "inspect", Description: `搜索原始记录（含已移出工作视图的记录），按新到旧返回 r 引用。首次调用传 {} 或 {"query":"read_file"} 即可。无需筛选时省略 before、version、source_of，不填空字符串或猜测编号。`, Parameters: tool.ObjectSchema(map[string]any{
+			"query": tool.StringProp("正文、参数、工具名的关键词"), "before": tool.StringProp("翻页游标，例如 r18"), "limit": tool.IntProp("条数，默认 10，最多 30"),
+			"version": tool.StringProp("只看指定版本中可见的记录，例如 v3"), "source_of": tool.StringProp("摘要引用，例如 r23；列出它替代的记录"),
+		})}, m.inspect),
+		bind(tool.Spec{Name: prefix + "read", Description: "读取一组原始记录的片段；结果作为普通工具结果进入当前对话，不会固定该记录。", Parameters: tool.ObjectSchema(map[string]any{
+			"ref": tool.StringProp("记录号，例如 r18"), "result": tool.IntProp("可选：回执给出的组内结果序号，从 1 开始。指定后只读该条结果原文"), "offset": tool.IntProp("字符偏移，从 0 开始"), "limit": tool.IntProp("字符数，默认 1200，最多 4000"),
+		}, "ref")}, m.read),
+	}
+}
+
+type inspectArgs struct {
+	Query    string
+	Before   recordRef
+	Limit    int
+	Version  versionRef
+	SourceOf recordRef `json:"source_of"`
+}
+
+func (m *Manager) inspect(a inspectArgs) (string, error) {
+	if int(a.Before) > len(m.records) || a.Limit < 0 || int(a.Version) > len(m.versions) || int(a.SourceOf) > len(m.records) {
+		return "", fmt.Errorf("无效的范围、版本或来源引用")
+	}
+	if a.Limit == 0 {
+		a.Limit = 10
+	}
+	a.Limit = min(a.Limit, 30)
+	var b strings.Builder
+	fmt.Fprintf(&b, "请求估算 token=%d；自动压缩阈值=%d；记录数=%d", m.overhead+EstimateTokens(m.messages(m.active.Refs)), m.threshold, len(m.records))
+	if len(m.versions) > 0 {
+		fmt.Fprintf(&b, "；可恢复 v1 至 v%d", len(m.versions))
+	}
+	b.WriteString("\n" + m.goalLine())
+	var allowed map[int]bool
+	if a.Version > 0 {
+		allowed = map[int]bool{}
+		for _, id := range m.versions[a.Version-1].Refs {
+			allowed[id] = true
+		}
+	}
+	if a.SourceOf > 0 {
+		sources := map[int]bool{}
+		for _, id := range m.records[a.SourceOf-1].Sources {
+			if allowed == nil || allowed[id] {
+				sources[id] = true
+			}
+		}
+		allowed = sources
+	}
+	visible := map[int]bool{}
+	for _, id := range m.active.Refs {
+		visible[id] = true
+	}
+	open := m.open()
+	count := 0
+	start := len(m.records)
+	if a.Before > 0 {
+		start = min(start, int(a.Before)-1)
+	}
+	last := 0
+	for i := start - 1; i >= 0; i-- {
+		id := i + 1
+		if id == open || (allowed != nil && !allowed[id]) {
+			continue
+		}
+		r := m.records[i]
+		if a.Query != "" && !strings.Contains(strings.ToLower(FormatTranscript(r.Messages)), strings.ToLower(a.Query)) {
+			continue
+		}
+		if count == a.Limit {
+			fmt.Fprintf(&b, "下一页 before=r%d", last)
+			break
+		}
+		status := "已移出"
+		if visible[id] {
+			status = "可见"
+		}
+		if slices.Contains(m.active.Pins, id) || r.Messages[0].Role == llm.RoleUser {
+			status = "受保护"
+		}
+		fmt.Fprintf(&b, "%s | %s | ~%d tokens\n", m.label(id), status, EstimateTokens(m.messages([]int{id})))
+		count++
+		last = id
+	}
+	return b.String(), nil
+}
+
+type readArgs struct {
+	Ref           recordRef
+	Result        *int
+	Offset, Limit int
+}
+
+func (m *Manager) read(a readArgs) (string, error) {
+	if a.Ref < 1 || int(a.Ref) > len(m.records) || int(a.Ref) == m.open() {
+		return "", fmt.Errorf("引用不存在或尚未闭合")
+	}
+	msgs := m.records[a.Ref-1].Messages
+	if a.Offset < 0 || a.Limit < 0 {
+		return "", fmt.Errorf("分页范围无效")
+	}
+	if a.Limit == 0 {
+		a.Limit = 1200
+	}
+	var raw string
+	if a.Result != nil {
+		i := *a.Result
+		if i < 1 || i >= len(msgs) {
+			return "", fmt.Errorf("该记录没有第 %d 个工具结果", i)
+		}
+		raw = msgs[i].Content
+	} else {
+		raw = FormatTranscript(msgs)
+	}
+	page, n, ok := runePage(raw, a.Offset, min(a.Limit, 4000))
+	if !ok {
+		return "", fmt.Errorf("分页范围无效")
+	}
+	return fmt.Sprintf("%s 字符 [%d,%d)/%d\n%s", m.label(int(a.Ref)), a.Offset, a.Offset+n, utf8.RuneCountInString(raw), page), nil
+}

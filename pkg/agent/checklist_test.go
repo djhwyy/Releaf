@@ -1,0 +1,146 @@
+package agent
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"my-harness/pkg/llm"
+	"my-harness/pkg/task"
+)
+
+func TestReviewReservesVerdictRound(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		illegalCall bool
+	}{
+		{"证据不足仍能交付判定", false}, {"判定轮禁止执行工具", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			round := 0
+			events := []Event{}
+			client := newFakeClient(func(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+				round++
+				if (len(req.Tools) == 0) != (round == 100) {
+					t.Fatalf("第 %d 轮工具配置不符", round)
+				}
+				call := llm.ToolCall{Type: "function", Function: llm.FunctionCall{Name: "review_read", Arguments: `{"ref":"r1"}`}}
+				msg := llm.Message{ToolCalls: []llm.ToolCall{call}}
+				if round == 100 {
+					if !strings.Contains(req.Messages[0].Content, "第 100/100 轮") {
+						t.Fatal("未提供最后一轮提示")
+					}
+					if !tc.illegalCall {
+						msg = llm.Message{Content: `{"status":"blocked","reason":"缺少仓库读取权限，无法验证"}`}
+					}
+				}
+				return &llm.ChatResponse{Message: msg}, nil
+			})
+			a := New(client, nil, nil, Options{OnEvent: func(e Event) { events = append(events, e) }})
+			a.state = &TaskState{FirstRef: 1, Objective: "读取仓库"}
+			a.ctxmgr.AppendUser(strings.Repeat("证据", 500))
+			got := a.reviewDelivery(context.Background(), 24, "尝试读取", task.Check{Status: task.Complete}, &llm.Usage{})
+			if got.Status != task.Blocked || round != 100 {
+				t.Fatal(got, round)
+			}
+			if tc.illegalCall != strings.Contains(got.Reason, "未执行") {
+				t.Fatal(got.Reason)
+			}
+			var starts, ends int
+			for _, e := range events {
+				if e.AgentID == "" || e.AgentID != events[0].AgentID || e.AgentType != independentReviewType || e.ParentTurn != 24 {
+					t.Fatal("审查事件来源错误")
+				}
+				switch e.Type {
+				case EventToolStart:
+					starts++
+				case EventToolEnd:
+					ends++
+					if e.IsError || e.Arguments == "" || len([]rune(e.Result)) > 513 {
+						t.Fatal("回执失败或未截断")
+					}
+				}
+			}
+			last := events[len(events)-1]
+			if starts != 99 || ends != 99 || last.Type != EventReviewEnd || last.Action != task.Blocked || last.Turns != 100 {
+				t.Fatal(starts, ends, last)
+			}
+		})
+	}
+}
+
+func TestIndependentReviewWithoutMandatoryChecklist(t *testing.T) {
+	n, reviews, objectiveChecks := 0, 0, 0
+	c := newFakeClient(func(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		m := llm.Message{}
+		if strings.HasPrefix(req.Messages[0].Content, reviewPrompt) {
+			reviews++
+			if len(req.Messages) != 2 || len(req.Tools) != 2 || !strings.Contains(req.Messages[1].Content, "给出两种颜色") {
+				t.Fatal("审查输入未隔离或丢失任务要求")
+			}
+			m.Content = `{"status":"needs_repair","reason":"只有一种颜色"}`
+			if reviews == 3 {
+				m.Content = `{"status":"complete","reason":"答复包含红色和蓝色"}`
+			}
+		} else {
+			n++
+			switch n {
+			case 1:
+				m.Content = "已完成"
+			case 2, 3:
+				args := `{"items":["有颜色示例"],"reason":"初始目标"}`
+				if n == 3 {
+					args = `{"items":["答复给出两种颜色"],"reason":"核对用户数量要求"}`
+				}
+				m.ToolCalls = []llm.ToolCall{{Type: "function", Function: llm.FunctionCall{Name: checklistTool, Arguments: args}}}
+			case 4:
+				m.Content = "红色"
+			case 5:
+				if !strings.Contains(req.Messages[len(req.Messages)-1].Content, "只有一种颜色") {
+					t.Fatal("缺少审查反馈")
+				}
+				m.Content = "红色、蓝色"
+			default:
+				t.Fatal("无预期的模型调用")
+			}
+		}
+		return &llm.ChatResponse{Message: m}, nil
+	})
+	opts := Options{MaxTurns: 5, Task: &TaskOptions{Independent: true, Verify: func(context.Context) task.Check { objectiveChecks++; return task.Check{Status: task.Complete} }}}
+	a := New(c, nil, nil, opts)
+	r, err := a.Run(context.Background(), "给出两种颜色")
+	if err != nil || r.Task.Status != task.Complete || r.Task.Checks != 3 || objectiveChecks != 3 || reviews != 3 || len(r.Task.Revisions) != 2 {
+		t.Fatalf("验收错误：%+v %v", r, err)
+	}
+	b, err := a.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := New(c, nil, nil, opts)
+	if err = next.Restore(b); err != nil || next.state.latestChecklist().Version != 2 {
+		t.Fatal("清单未恢复", err)
+	}
+}
+
+func TestSocialTurnLeavesTaskUnchanged(t *testing.T) {
+	reviews := 0
+	c := newFakeClient(func(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		text := "你好！"
+		if strings.HasPrefix(req.Messages[0].Content, reviewPrompt) {
+			reviews++
+			text = `{"status":"complete","reason":"已回应问候"}`
+		}
+		return &llm.ChatResponse{Message: llm.Message{Content: text}}, nil
+	})
+	a := New(c, nil, nil, Options{Task: &TaskOptions{Independent: true, Verify: func(context.Context) task.Check { return task.Check{Status: task.Complete} }}})
+	if r, e := a.Run(context.Background(), "你好！"); e != nil || r.FinalText == "" || a.state.Status != task.Complete || reviews != 1 {
+		t.Fatal(r, e)
+	}
+	a.state = &TaskState{Objective: "写报告", Checks: 2, Check: task.Check{Status: task.Blocked, Reason: "缺授权"}}
+	if _, e := a.Run(context.Background(), "谢谢"); e != nil || a.state.Status != task.Blocked || a.state.Checks != 2 || len(a.state.Followups) != 0 {
+		t.Fatal(a.state, e)
+	}
+	if reviews != 2 || len(c.Requests()) != 4 || isSocialTurn("你好，请写报告") {
+		t.Fatal("不应吞掉实际请求")
+	}
+}

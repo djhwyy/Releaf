@@ -1,0 +1,11 @@
+.DS_Store
+/.screenshots/
+/.harness/
+/.my-harness/
+/harness.toml
+/.env
+/.env.*
+!/.env.example
+/releaf
+/harness
+/docs/context-edit-live-*.json

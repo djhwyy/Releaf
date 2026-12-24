@@ -1,0 +1,319 @@
+// Package contextmgr 将原始记录与每次请求实际使用的工作视图分开保存。
+package contextmgr
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+
+	"my-harness/pkg/llm"
+)
+
+// 引用从 1 开始。一组工具调用和全部返回共享一个引用，不能拆开编辑。
+type record struct {
+	Messages []*llm.Message `json:"messages"`
+	Sources  []int          `json:"sources,omitempty"`
+}
+
+type view struct {
+	Refs []int `json:"refs"`
+	Pins []int `json:"pins,omitempty"`
+}
+
+func (v view) clone() view { return view{slices.Clone(v.Refs), slices.Clone(v.Pins)} }
+
+type Manager struct {
+	records             []record
+	active              view
+	versions            []view // 编辑前的视图；仅保存引用，不复制正文。
+	pending             []Mutation
+	threshold, overhead int // 来自当前 Agent 的系统提示和工具定义，不写入快照。
+}
+
+type Mutation struct {
+	Action                                                   string
+	Version                                                  int
+	MessagesBefore, MessagesAfter, TokensBefore, TokensAfter int
+}
+
+type Stats struct{ Messages, EstimatedTokens, ArchivedToolResults int }
+
+func New() *Manager { return &Manager{} }
+
+func (m *Manager) add(r record) int {
+	m.records = append(m.records, r)
+	return len(m.records)
+}
+
+func (m *Manager) Append(msg *llm.Message) {
+	if msg == nil {
+		return
+	}
+	id := m.add(record{Messages: []*llm.Message{msg.Clone()}})
+	m.active.Refs = append(m.active.Refs, id)
+}
+func (m *Manager) AppendUser(text string) { m.Append(&llm.Message{Role: llm.RoleUser, Content: text}) }
+
+func (m *Manager) AppendToolResult(id, name, content string) error {
+	ref := m.open()
+	if ref == 0 {
+		return fmt.Errorf("没有等待结果的工具轮：%s", id)
+	}
+	r := &m.records[ref-1]
+	want := r.Messages[0].ToolCalls[len(r.Messages)-1]
+	if want.ID != id || want.Function.Name != name {
+		return fmt.Errorf("工具结果与待完成调用 %s/%s 不匹配", want.Function.Name, want.ID)
+	}
+	r.Messages = append(r.Messages, &llm.Message{Role: llm.RoleTool, ToolCallID: id, Name: name, Content: content})
+	if len(r.Messages)-1 == len(r.Messages[0].ToolCalls) && len(m.records) > ref {
+		// 执行期间把未闭合的工具组留在末尾，以便收齐回执。在此期间新建的
+		// 记录只可能是工作摘要；闭合后把工具组放回这些可见摘要之前。
+		refs := m.active.Refs
+		last := len(refs) - 1
+		if pos := slices.IndexFunc(refs[:last], func(id int) bool { return id > ref }); pos >= 0 {
+			copy(refs[pos+1:], refs[pos:last])
+			refs[pos] = ref
+		}
+	}
+	return nil
+}
+
+// 返回尚未收齐工具结果的记录；闭合后原文不再改变。
+func (m *Manager) open() int {
+	if len(m.active.Refs) == 0 {
+		return 0
+	}
+	id := m.active.Refs[len(m.active.Refs)-1]
+	msgs := m.records[id-1].Messages
+	if len(msgs[0].ToolCalls) > len(msgs)-1 {
+		return id
+	}
+	return 0
+}
+
+func (m *Manager) FinishPending() {
+	if id := m.open(); id != 0 {
+		msgs := m.records[id-1].Messages
+		for _, c := range msgs[0].ToolCalls[len(msgs)-1:] {
+			_ = m.AppendToolResult(c.ID, c.Function.Name, "[工具调用中断，没有可用结果]")
+		}
+	}
+}
+
+func (m *Manager) messages(ids []int) []*llm.Message {
+	var out []*llm.Message
+	for _, id := range ids {
+		for slot, msg := range m.records[id-1].Messages {
+			out = append(out, visibleResult(id, slot, msg))
+		}
+	}
+	return out
+}
+func (m *Manager) Messages() []*llm.Message { return llm.CloneMessages(m.messages(m.active.Refs)) }
+func (m *Manager) Stats() Stats {
+	msgs := m.messages(m.active.Refs)
+	s := Stats{Messages: len(msgs), EstimatedTokens: EstimateTokens(msgs)}
+	for _, r := range m.records {
+		s.ArchivedToolResults += len(r.Messages) - 1
+	}
+	return s
+}
+func (m *Manager) CloneInherited() *Manager {
+	child := New()
+	end := len(m.records)
+	open := m.open()
+	if open != 0 && open == end {
+		end--
+	}
+	for i, r := range m.records[:end] {
+		if i+1 == open {
+			child.Append(&llm.Message{Role: llm.RoleAssistant, Content: "[父 Agent 未完成的工具调用已省略]"})
+			continue
+		}
+		child.add(record{llm.CloneMessages(r.Messages), slices.Clone(r.Sources)})
+	}
+	child.active = m.active.clone()
+	child.active.Refs = without(child.active.Refs, open)
+	for _, v := range m.versions {
+		child.versions = append(child.versions, v.clone())
+	}
+	return child
+}
+
+func (m *Manager) DrainMutations() []Mutation { out := m.pending; m.pending = nil; return out }
+
+func (m *Manager) SetBudget(threshold, overhead int) {
+	m.threshold, m.overhead = threshold, overhead
+}
+
+type Edit struct {
+	Base    string `json:"base"`
+	Include []int  `json:"include"`
+	Exclude []int  `json:"exclude"`
+	Summary string `json:"summary"`
+	Restore int    `json:"restore"`
+}
+
+func (m *Manager) Edit(e Edit) (Mutation, error) { return m.edit(e, "edit") }
+
+func (m *Manager) edit(e Edit, action string) (Mutation, error) {
+	v := m.active.clone()
+	open := m.open()
+	switch {
+	case e.Restore != 0:
+		if e.Restore < 1 || e.Restore > len(m.versions) || e.Base != "" || len(e.Include)+len(e.Exclude) > 0 || e.Summary != "" {
+			return Mutation{}, fmt.Errorf("restore 必须单独指定已有版本")
+		}
+		v = m.versions[e.Restore-1].clone()
+	case e.Base == "fresh":
+		v = view{}
+	case e.Base == "" || e.Base == "current":
+	default:
+		return Mutation{}, fmt.Errorf("未知的 base: %s", e.Base)
+	}
+	show, pin := map[int]bool{}, map[int]bool{}
+	for _, id := range v.Refs {
+		show[id] = true
+	}
+	for _, id := range v.Pins {
+		pin[id] = true
+	}
+	seen := map[int]bool{}
+	for _, ids := range [][]int{e.Include, e.Exclude} {
+		for _, id := range ids {
+			if id <= 0 || id > len(m.records) || id == open || seen[id] {
+				return Mutation{}, fmt.Errorf("引用 r%d 无效、重复或尚未闭合", id)
+			}
+			seen[id] = true
+		}
+	}
+	for _, id := range e.Include {
+		show[id] = true
+		pin[id] = true
+	}
+	current := map[int]bool{}
+	if len(e.Exclude) > 0 {
+		for _, id := range m.active.Refs {
+			current[id] = true
+		}
+	}
+	for _, id := range e.Exclude {
+		if m.records[id-1].Messages[0].Role == llm.RoleUser {
+			return Mutation{}, fmt.Errorf("用户原话 r%d 受保护", id)
+		}
+		if !current[id] {
+			return Mutation{}, fmt.Errorf("r%d 已不在工作视图中；请用 context_inspect 核对目标", id)
+		}
+		delete(show, id)
+		delete(pin, id)
+	}
+	next := view{}
+	var removed []int
+	for _, id := range m.active.Refs {
+		if !show[id] && id != open && m.records[id-1].Messages[0].Role != llm.RoleUser {
+			removed = append(removed, id)
+		}
+	}
+	// 保留已有视图的相对顺序（摘要可能排在较新的工具调用之前）。
+	for _, id := range v.Refs {
+		if show[id] && id != open {
+			next.Refs = append(next.Refs, id)
+		}
+	}
+	present := map[int]bool{}
+	for _, id := range next.Refs {
+		present[id] = true
+	}
+	for i, r := range m.records {
+		id := i + 1
+		if id != open && !present[id] && (show[id] || r.Messages[0].Role == llm.RoleUser) {
+			pos := slices.IndexFunc(next.Refs, func(other int) bool { return other > id })
+			if pos < 0 {
+				pos = len(next.Refs)
+			}
+			next.Refs = slices.Insert(next.Refs, pos, id)
+		}
+		if pin[id] {
+			next.Pins = append(next.Pins, id)
+		}
+	}
+	summary := strings.TrimSpace(e.Summary)
+	if summary == "" && slices.Equal(next.Refs, without(m.active.Refs, open)) && slices.Equal(next.Pins, m.active.Pins) {
+		return Mutation{}, fmt.Errorf("视图没有变化")
+	}
+	before := m.messages(m.active.Refs)
+	previous := m.active.clone()
+	previous.Refs = without(previous.Refs, open)
+	m.versions = append(m.versions, previous)
+	if summary != "" {
+		id := m.add(record{Messages: []*llm.Message{{Role: llm.RoleAssistant, Content: "[工作摘要]\n" + summary}}, Sources: removed})
+		pos := len(next.Refs)
+		if action == "auto_compact" && len(removed) > 0 {
+			pos = 0
+			for _, ref := range m.active.Refs {
+				if ref == removed[0] {
+					break
+				}
+				if show[ref] {
+					pos++
+				}
+			}
+		}
+		next.Refs = slices.Insert(next.Refs, pos, id)
+	}
+	if open != 0 {
+		next.Refs = append(next.Refs, open)
+	}
+	m.active = next
+	after := m.messages(next.Refs)
+	mut := Mutation{action, len(m.versions), len(before), len(after), EstimateTokens(before), EstimateTokens(after)}
+	m.pending = append(m.pending, mut)
+	return mut, nil
+}
+
+func without(ids []int, id int) []int {
+	return slices.DeleteFunc(slices.Clone(ids), func(n int) bool { return n == id })
+}
+
+func (m *Manager) AutoCompact(ctx context.Context, keep int, summarize func(context.Context, []*llm.Message) (string, error)) (Mutation, bool, error) {
+	cut := len(m.active.Refs)
+	for keep > 0 && cut > 0 {
+		cut--
+		keep -= len(m.records[m.active.Refs[cut]-1].Messages)
+	}
+	var ids []int
+	for _, id := range m.active.Refs[:cut] {
+		r := m.records[id-1]
+		if r.Messages[0].Role != llm.RoleUser && !slices.Contains(m.active.Pins, id) && id != m.open() {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return Mutation{}, false, nil
+	}
+	msgs := m.messages(ids)
+	text, err := summarize(ctx, llm.CloneMessages(msgs))
+	if err != nil {
+		return Mutation{}, false, err
+	}
+	if strings.TrimSpace(text) == "" {
+		return Mutation{}, false, fmt.Errorf("摘要为空")
+	}
+	if EstimateTextTokens("[工作摘要]\n"+text)+4 >= EstimateTokens(msgs) {
+		return Mutation{}, false, nil
+	}
+	mut, err := m.edit(Edit{Exclude: ids, Summary: text}, "auto_compact")
+	return mut, err == nil, err
+}
+
+func FormatTranscript(msgs []*llm.Message) string {
+	var b strings.Builder
+	for _, msg := range msgs {
+		fmt.Fprintf(&b, "[%s %s %s] %s\n", msg.Role, msg.Name, msg.ToolCallID, msg.Content)
+		for _, c := range msg.ToolCalls {
+			fmt.Fprintf(&b, "[%s %s] %s\n", c.Function.Name, c.ID, c.Function.Arguments)
+		}
+	}
+	return b.String()
+}
