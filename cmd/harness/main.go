@@ -531,6 +531,7 @@ func run(cfg *runtimeConfig, prompt string) error {
 		}
 	}
 	ag = agent.New(client, reg, mgr, agent.Options{
+		JobCheckpoint:         save,
 		Task:                  taskOpts,
 		SystemPrompt:          systemPrompt,
 		MaxTurns:              cfg.maxTurns,

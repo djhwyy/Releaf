@@ -35,4 +35,6 @@ go build -o ./releaf ./cmd/harness
 
 Releaf 还提供本地文件工具、bash、按需加载的 Skills、MCP 工具、子 Agent 派遣和可选的独立结束验收。同一轮的普通工具调用默认并行；`context_edit` 必须是该轮唯一的调用，混发时整批不执行。
 
+子 Agent 也支持[跨轮后台执行](docs/cli.md#后台子任务)：派遣时设置 `background: true` 即可先取得任务 ID，让主 Agent 继续独立工作，之后再取回结果。普通工具与未指定该参数的派遣保持原有行为。
+
 继续阅读：[CLI 使用与参数](docs/cli.md) · [工作视图编辑示例](docs/context-edit-example.md) · [任务状态与结束验收](docs/task-acceptance.md)

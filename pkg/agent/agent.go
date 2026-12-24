@@ -40,7 +40,9 @@ const SummarizeSystemPrompt = `你是一个上下文压缩助手。请把给定�
 
 // Options 是 Agent 的运行配置。
 type Options struct {
-	Task *TaskOptions
+	// JobCheckpoint persists accepted jobs even when task review is disabled.
+	JobCheckpoint func() error
+	Task          *TaskOptions
 	// SystemPrompt 为空时使用默认系统提示词（见 DefaultSystemPrompt）。
 	SystemPrompt string
 	// MaxTurns 为单次 Run 最大轮数，<=0 时使用默认值。
@@ -65,6 +67,7 @@ type Result struct {
 
 // Agent 组合模型客户端、工具注册表与上下文管理器，驱动完整的 agent loop。
 type Agent struct {
+	jobs                jobSet
 	eventMu             sync.Mutex
 	independentReviewer bool
 	state               *TaskState
@@ -170,6 +173,7 @@ func DefaultSystemPrompt(workdir string) string {
 
 // Run 接收用户输入并运行 agent loop，直到模型返回不带工具调用的最终回复。
 func (a *Agent) Run(ctx context.Context, userInput string) (*Result, error) {
+	defer a.jobs.stop()
 	defer a.ctxmgr.FinishPending()
 	gated := a.opts.Task != nil
 	if gated && a.opts.Task.Independent && a.state != nil && a.state.Status != task.Complete && isSocialTurn(userInput) {
@@ -240,6 +244,10 @@ func (a *Agent) Run(ctx context.Context, userInput string) (*Result, error) {
 		}
 
 		specs := a.tools.Specs()
+		hasJobs := a.jobs.any()
+		if hasJobs {
+			specs = append(specs, jobSpecs()...)
+		}
 		if gated && a.opts.Task.Independent {
 			spec := a.checklistEditor().Spec()
 			specs = append(specs, llm.ToolSpec{Name: spec.Name, Description: spec.Description, Parameters: spec.Parameters})
@@ -247,6 +255,8 @@ func (a *Agent) Run(ctx context.Context, userInput string) (*Result, error) {
 		working := a.ctxmgr.Messages()
 		messages := make([]llm.Message, 0, 1+len(working))
 		messages = append(messages, llm.Message{Role: llm.RoleSystem, Content: a.opts.SystemPrompt + "\n\n" + batchGuidance})
+		jobNotice := a.jobs.notice()
+		messages[0].Content += jobNotice
 		if retryNote != "" {
 			messages[0].Content += "\n" + retryNote
 			retryNote = ""
@@ -291,7 +301,7 @@ func (a *Agent) Run(ctx context.Context, userInput string) (*Result, error) {
 				if d.ReasoningContent != "" {
 					a.emit(Event{Type: EventReasoningDelta, Turn: turn, Text: d.ReasoningContent})
 				}
-				if d.Content != "" && !gated {
+				if d.Content != "" && !gated && jobNotice == "" {
 					a.emit(Event{Type: EventTextDelta, Turn: turn, Text: d.Content})
 				}
 			})
@@ -312,6 +322,11 @@ func (a *Agent) Run(ctx context.Context, userInput string) (*Result, error) {
 		assistant := resp.Message
 		assistant.Role = llm.RoleAssistant
 		assistant.Normalize()
+		if len(assistant.ToolCalls) == 0 && jobNotice != "" {
+			retryNote = "候选答复尚未提交：先读取后台结果，或显式放弃不需要的任务。"
+			a.emit(Event{Type: EventBatchRejected, Turn: turn, Reason: retryNote})
+			continue
+		}
 		if verdictOnly && len(assistant.ToolCalls) > 0 {
 			return &Result{Turns: turn, Usage: usage}, errors.New("审查判定轮收到工具请求，未执行；缺少最终判定")
 		}
@@ -396,8 +411,11 @@ func (a *Agent) Run(ctx context.Context, userInput string) (*Result, error) {
 				if editErr != nil {
 					res = tool.ErrorResult(editErr.Error())
 				}
+			} else if hasJobs && (tc.Function.Name == "job_result" || tc.Function.Name == "job_cancel" || tc.Function.Name == "job_wait") {
+				res = a.jobs.control(ctx, tc.Function.Name, tc.Function.Arguments)
 			} else {
-				res = a.tools.Execute(WithContextManager(ctx, a.ctxmgr), tc.Function.Name, json.RawMessage(tc.Function.Arguments))
+				execCtx := tool.WithStarter(WithContextManager(ctx, a.ctxmgr), func(c context.Context, name string, w tool.Work) tool.Result { return a.jobs.start(c, name, tc.ID, w) })
+				res = a.tools.Execute(execCtx, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
 			}
 			duration := time.Since(start)
 			a.emit(Event{

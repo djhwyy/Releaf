@@ -138,7 +138,7 @@ func (m *Manager) Register(reg *tool.Registry) error {
 	if reg == nil {
 		return fmt.Errorf("工具注册表不能为空")
 	}
-	t := tool.NewFuncTool(m.delegateSpec(), m.executeDelegate)
+	t := tool.NewBackgroundTool(m.delegateSpec(), m.prepareDelegate)
 	if err := reg.Register(t); err != nil {
 		return fmt.Errorf("注册 %s 失败: %w", ToolNameDelegateTask, err)
 	}
@@ -162,6 +162,7 @@ func (m *Manager) delegateSpec() tool.Spec {
 		},
 		"task":            tool.StringProp("要下发的完整任务描述：目标、约束、已有信息、期望输出。子 Agent 只能看到任务文本，以及 inherit_context=true 时继承的上下文。"),
 		"inherit_context": tool.BoolProp("是否复制主 Agent 的工作视图、历史原文与版本（默认 false）。context_recovery 只按需查询父记录，必须省略或为 false。"),
+		"background":      tool.BoolProp("默认 false，同步返回结果。true 先返回 job_id；可继续独立工作，再 job_wait / job_result，放弃时 job_cancel。受理不代表完成。"),
 	}, "type", "task")
 	return tool.Spec{
 		Name:        ToolNameDelegateTask,
@@ -170,89 +171,96 @@ func (m *Manager) delegateSpec() tool.Spec {
 	}
 }
 
-func (m *Manager) executeDelegate(ctx context.Context, raw json.RawMessage) (tool.Result, error) {
+func (m *Manager) prepareDelegate(ctx context.Context, raw json.RawMessage) (tool.Work, error) {
 	var args struct {
 		Type           string `json:"type"`
 		Task           string `json:"task"`
 		InheritContext bool   `json:"inherit_context"`
+		Background     bool   `json:"background"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
-		return tool.Result{}, fmt.Errorf("参数解析失败: %w", err)
+		return nil, fmt.Errorf("参数解析失败: %w", err)
 	}
 	typeName := strings.TrimSpace(args.Type)
 	if typeName == "" {
-		return tool.Result{}, fmt.Errorf("type 不能为空，可用类型: %s", strings.Join(m.typeOrder, ", "))
+		return nil, fmt.Errorf("type 不能为空，可用类型: %s", strings.Join(m.typeOrder, ", "))
 	}
 	typ, ok := m.types[typeName]
 	if !ok {
-		return tool.Result{}, fmt.Errorf("未知的子 Agent 类型 %q，可用类型: %s", typeName, strings.Join(m.typeOrder, ", "))
+		return nil, fmt.Errorf("未知的子 Agent 类型 %q，可用类型: %s", typeName, strings.Join(m.typeOrder, ", "))
 	}
 	task := strings.TrimSpace(args.Task)
 	if task == "" {
-		return tool.Result{}, fmt.Errorf("task 不能为空")
+		return nil, fmt.Errorf("task 不能为空")
 	}
 	if err := ctx.Err(); err != nil {
-		return tool.Result{}, err
+		return nil, err
 	}
 
 	parentMgr := agent.ContextManagerFromContext(ctx)
 	recovery := typeName == TypeContextRecovery
 	if recovery && (args.InheritContext || parentMgr == nil) {
-		return tool.Result{}, fmt.Errorf("context_recovery 需要当前父会话；inherit_context 必须省略或为 false")
+		return nil, fmt.Errorf("context_recovery 需要当前父会话；inherit_context 必须省略或为 false")
 	}
 	childCtx := contextmgr.New()
 	if args.InheritContext {
 		if parentMgr == nil {
-			return tool.Result{}, fmt.Errorf("inherit_context=true 但当前工具执行上下文没有可继承的父上下文")
+			return nil, fmt.Errorf("inherit_context=true 但当前工具执行上下文没有可继承的父上下文")
 		}
 		childCtx = parentMgr.CloneInherited()
 	}
 	var childTools *tool.Registry
 	if recovery {
+		if args.Background {
+			parentMgr = parentMgr.CloneInherited()
+		}
 		childTools = tool.NewRegistry()
 		for _, t := range parentMgr.RecoveryTools() {
 			if err := childTools.Register(t); err != nil {
-				return tool.Result{}, err
+				return nil, err
 			}
 		}
 	} else {
 		var err error
 		childTools, err = m.buildChildRegistry(childCtx)
 		if err != nil {
-			return tool.Result{}, err
+			return nil, err
 		}
 	}
 
 	childID := fmt.Sprintf("%s-%d", typeName, m.seq.Add(1))
-	onEvent := func(ev agent.Event) {
-		if m.onEvent == nil {
-			return
+	return func(ctx context.Context) (tool.Result, error) {
+		onEvent := func(ev agent.Event) {
+			ev.JobID = agent.ReportJobProgress(ctx)
+			if m.onEvent == nil {
+				return
+			}
+			ev.AgentID = childID
+			ev.AgentType = typeName
+			m.eventMu.Lock()
+			defer m.eventMu.Unlock()
+			m.onEvent(ev)
 		}
-		ev.AgentID = childID
-		ev.AgentType = typeName
-		m.eventMu.Lock()
-		defer m.eventMu.Unlock()
-		m.onEvent(ev)
-	}
-	child := agent.New(m.client, childTools, childCtx, agent.Options{
-		SystemPrompt:          m.systemPrompt(typ),
-		MaxTurns:              m.maxTurns,
-		AutoCompactTokens:     m.autoCompactTokens,
-		AutoCompactKeepRecent: m.autoCompactKeepRecent,
-		Streaming:             m.streaming,
-		OnEvent:               onEvent,
-	})
+		child := agent.New(m.client, childTools, childCtx, agent.Options{
+			SystemPrompt:          m.systemPrompt(typ),
+			MaxTurns:              m.maxTurns,
+			AutoCompactTokens:     m.autoCompactTokens,
+			AutoCompactKeepRecent: m.autoCompactKeepRecent,
+			Streaming:             m.streaming,
+			OnEvent:               onEvent,
+		})
 
-	res, runErr := child.Run(ctx, buildTaskInput(typeName, task, args.InheritContext))
-	if runErr != nil {
-		if res != nil {
-			content := fmt.Sprintf("[子 Agent 执行失败]\n类型: %s\n继承上下文: %t\n轮数: %d\n错误: %v\n结果:\n%s",
-				typeName, args.InheritContext, res.Turns, runErr, strings.TrimSpace(res.FinalText))
-			return tool.Result{Content: content, IsError: true}, nil
+		res, runErr := child.Run(ctx, buildTaskInput(typeName, task, args.InheritContext))
+		if runErr != nil {
+			if res != nil {
+				content := fmt.Sprintf("[子 Agent 执行失败]\n类型: %s\n继承上下文: %t\n轮数: %d\n错误: %v\n结果:\n%s",
+					typeName, args.InheritContext, res.Turns, runErr, strings.TrimSpace(res.FinalText))
+				return tool.Result{Content: content, IsError: true}, nil
+			}
+			return tool.Result{}, fmt.Errorf("子 Agent 执行失败: %w", runErr)
 		}
-		return tool.Result{}, fmt.Errorf("子 Agent 执行失败: %w", runErr)
-	}
-	return tool.TextResult(formatChildResult(typeName, args.InheritContext, res)), nil
+		return tool.TextResult(formatChildResult(typeName, args.InheritContext, res)), nil
+	}, nil
 }
 
 func (m *Manager) buildChildRegistry(childCtx *contextmgr.Manager) (*tool.Registry, error) {

@@ -36,22 +36,32 @@ func (a *Agent) taskEvent(turn int) {
 // 保持已有 v2 上下文快照格式，任务状态作为可选附加字段原子保存。
 func (a *Agent) Snapshot() ([]byte, error) {
 	data, err := a.ctxmgr.Snapshot()
-	if err != nil || a.state == nil {
+	jobs := a.jobs.snapshot()
+	if err != nil || (a.state == nil && len(jobs) == 0) {
 		return data, err
 	}
 	var fields map[string]json.RawMessage
 	if err = json.Unmarshal(data, &fields); err != nil {
 		return nil, err
 	}
-	fields["task_state"], err = json.Marshal(a.state)
-	if err != nil {
-		return nil, err
+	if a.state != nil {
+		fields["task_state"], err = json.Marshal(a.state)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(jobs) > 0 {
+		fields["jobs"], err = json.Marshal(jobs)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return json.Marshal(fields)
 }
 func (a *Agent) Restore(data []byte) error {
 	var extra struct {
-		Task *TaskState `json:"task_state"`
+		Task *TaskState  `json:"task_state"`
+		Jobs []jobRecord `json:"jobs"`
 	}
 	if err := json.Unmarshal(data, &extra); err != nil {
 		return err
@@ -63,11 +73,15 @@ func (a *Agent) Restore(data []byte) error {
 		return err
 	}
 	a.state = extra.Task
+	a.jobs.restore(extra.Jobs)
 	return nil
 }
 func (a *Agent) checkpoint() error {
 	if t := a.opts.Task; t != nil && t.Checkpoint != nil {
 		return t.Checkpoint()
+	}
+	if a.opts.JobCheckpoint != nil && a.jobs.any() {
+		return a.opts.JobCheckpoint()
 	}
 	return nil
 }

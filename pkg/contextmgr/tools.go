@@ -41,8 +41,8 @@ func Tools(m *Manager) []tool.Tool {
 	})}, m.editTool))
 }
 
-// RecoveryTools exposes only closed parent records while synchronous delegation
-// keeps the parent view stable. References retain the parent's numbering.
+// RecoveryTools reads closed parent records with stable parent numbering.
+// Background callers must bind these readers to the acceptance-time snapshot.
 func (m *Manager) RecoveryTools() []tool.Tool { return m.historyReaders("parent_") }
 
 func (m *Manager) historyReaders(prefix string) []tool.Tool {

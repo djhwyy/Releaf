@@ -80,7 +80,7 @@ func (r *Registry) add(t Tool, deferred bool) error {
 	if name == "" {
 		return fmt.Errorf("工具名不能为空")
 	}
-	if name == MetaListExtraTools || name == MetaLoadExtraTools {
+	if name == MetaListExtraTools || name == MetaLoadExtraTools || name == "job_wait" || name == "job_result" || name == "job_cancel" {
 		return fmt.Errorf("工具名 %q 为系统保留名称", name)
 	}
 	r.mu.Lock()
