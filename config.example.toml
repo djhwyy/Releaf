@@ -1,0 +1,37 @@
+# Releaf 最小配置。先在环境中设置 OPENAI_API_KEY，再从仓库根目录试运行：
+#   go run ./cmd/releaf -config ./config.example.toml "你好"
+# 要作为默认配置使用：mkdir -p ~/.releaf && cp -n config.example.toml ~/.releaf/config.toml
+
+model = "gpt-4o-mini"
+model_provider = "openai"  # 对应下面的 [model_providers.openai]
+
+[model_providers.openai]
+base_url = "https://api.openai.com/v1"
+wire_api = "chat_completions"  # 兼容服务也可用 "responses"，按服务支持选择
+api_key_env = "OPENAI_API_KEY"  # 填环境变量名，不填密钥值
+
+# 可选：取消需要的行前面的注释。省略整个 [agent] 表即可使用内置默认值。
+# [agent]
+# max_turns = 50
+# stream = true
+# auto_compact_tokens = 100000     # 自动压缩的估算 token 阈值；负数关闭，仍可主动编辑
+# auto_compact_keep_recent = 4     # 自动压缩时保留最近的消息，工具调用与回执不拆组
+# skills_dir = "/absolute/path/to/skills"  # 省略时使用 ~/.releaf/skills/
+# 默认每次新建随机会话。要恢复指定会话，可在命令行传 -session notes。
+
+# 可选：让独立审查者在提交最终答复前检查任务是否完成，会产生额外模型调用。
+# [task]
+# review = "independent"
+
+# 可选：接入一个已安装的 stdio MCP 服务。请替换为实际启动命令及参数。
+# [mcp_servers.tickets]
+# command = "/absolute/path/to/tickets-mcp"
+# args = []
+# deferred = true          # 先提供工具目录，模型按需加载具体工具定义
+# startup_timeout_sec = 15
+# tool_timeout_sec = 30
+
+# 若服务的 get_ticket 工具要求 token 参数，可交给 Releaf 注入。
+# 需同时启用上面的 tickets 服务，并在启动 Releaf 前设置 TICKETS_API_TOKEN。
+# [mcp_servers.tickets.tools.get_ticket.hidden_params]
+# token = "TICKETS_API_TOKEN"

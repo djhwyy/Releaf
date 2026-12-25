@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -169,6 +170,21 @@ func TestAgentLoopToolCallThenFinal(t *testing.T) {
 	}
 	if len(reqs[0].Tools) != 1 || reqs[0].Tools[0].Name != "echo" {
 		t.Fatalf("first request tools = %+v", reqs[0].Tools)
+	}
+	previous := 0
+	for _, req := range reqs {
+		_, line, ok := strings.Cut(req.Messages[0].Content, "\n[工作上下文] ")
+		var estimate, threshold int
+		_, err := fmt.Sscanf(line, "本轮输入估算约 %d tokens；自动压缩阈值 %d tokens。", &estimate, &threshold)
+		if !ok || err != nil || estimate <= previous || threshold != DefaultAutoCompactTokens {
+			t.Fatalf("无效或未更新的上下文估算: %q", line)
+		}
+		previous = estimate
+	}
+	for _, msg := range mgr.Messages() {
+		if strings.Contains(msg.Content, "[工作上下文]") {
+			t.Fatal("瞬时估算不应累积在工作视图中")
+		}
 	}
 	msgs := reqs[1].Messages
 	if len(msgs) != 4 {

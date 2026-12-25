@@ -15,7 +15,14 @@ go build -o ./releaf ./cmd/releaf
 ./releaf -h
 ```
 
-Releaf 的配置、Skills 和会话默认保存在 `~/.releaf/`。首次配置见 [CLI 指南：连接模型](docs/cli.md#连接模型)；旧安装见[迁移说明](docs/cli.md#从旧名称迁移)。
+首次使用可从 [config.example.toml](config.example.toml) 开始。在环境中设置 `OPENAI_API_KEY` 后，运行 `./releaf -config ./config.example.toml "你好"` 即可试用，无需改动已有配置。要设为默认配置：
+
+```bash
+mkdir -p ~/.releaf
+cp -n config.example.toml ~/.releaf/config.toml  # 不覆盖已有文件
+```
+
+Releaf 的配置、Skills 和会话默认保存在 `~/.releaf/`。接入其他模型服务见 [CLI 指南：连接模型](docs/cli.md#连接模型)；旧安装见[迁移说明](docs/cli.md#从旧名称迁移)。
 
 ```bash
 ./releaf -session notes "在工作目录创建 notes.md，写下三个待讨论的问题。"

@@ -291,6 +291,17 @@ func (a *Agent) Run(ctx context.Context, userInput string) (*Result, error) {
 			}
 		}
 
+		// 只改本轮请求副本，不将瞬时预算写入工作视图或归档。
+		inputTokens := contextmgr.EstimateToolTokens(req.Tools)
+		for i := range req.Messages {
+			inputTokens += contextmgr.EstimateTokens([]*llm.Message{&req.Messages[i]})
+		}
+		budget := "自动压缩已关闭"
+		if a.opts.AutoCompactTokens > 0 {
+			budget = fmt.Sprintf("自动压缩阈值 %d tokens", a.opts.AutoCompactTokens)
+		}
+		req.Messages[0].Content += fmt.Sprintf("\n[工作上下文] 本轮输入估算约 %d tokens；%s。", inputTokens, budget)
+
 		a.emit(Event{Type: EventTurnStart, Turn: turn})
 		var (
 			resp *llm.ChatResponse
@@ -463,9 +474,7 @@ func (a *Agent) maybeAutoCompact(ctx context.Context, turn int) {
 	msgs := a.ctxmgr.Messages()
 	specs := a.tools.Specs()
 	overhead := contextmgr.EstimateTextTokens(a.opts.SystemPrompt + "\n\n" + batchGuidance)
-	for _, s := range specs {
-		overhead += 8 + contextmgr.EstimateTextTokens(s.Name) + contextmgr.EstimateTextTokens(s.Description) + contextmgr.EstimateTextTokens(string(s.Parameters))
-	}
+	overhead += contextmgr.EstimateToolTokens(specs)
 	a.ctxmgr.SetBudget(a.opts.AutoCompactTokens, overhead)
 	if a.opts.AutoCompactTokens <= 0 {
 		return

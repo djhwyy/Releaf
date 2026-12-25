@@ -8,6 +8,8 @@ releaf [选项] [任务描述]
 
 ## 连接模型
 
+可直接复制仓库根目录的 [config.example.toml](../config.example.toml) 作为起点。示例默认只连接模型，另附上下文压缩、Skills、独立验收和 MCP 的可选配置。
+
 Releaf 默认读取 `~/.releaf/config.toml`。首次使用 OpenAI 默认端点时，可以直接使用已设置的 `OPENAI_API_KEY`；默认模型为 `gpt-4o-mini`。使用其他兼容服务时，例如下面的 TOML（将占位值替换为实际配置）：
 
 ```toml

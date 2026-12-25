@@ -42,3 +42,12 @@ func EstimateTokens(messages []*llm.Message) int {
 	}
 	return total
 }
+
+// EstimateToolTokens 使用和自动压缩预算一致的工具定义估算口径。
+func EstimateToolTokens(tools []llm.ToolSpec) int {
+	total := 0
+	for _, s := range tools {
+		total += 8 + EstimateTextTokens(s.Name) + EstimateTextTokens(s.Description) + EstimateTextTokens(string(s.Parameters))
+	}
+	return total
+}
