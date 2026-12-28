@@ -678,6 +678,34 @@ func TestAgentPerTurnUsageCachedTokensAndDeferredSnapshot(t *testing.T) {
 	}
 }
 
+func TestAgentRejectsIncompleteFinishReasonWithoutExecutingTools(t *testing.T) {
+	var executed int32
+	reg := tool.NewRegistry()
+	if err := reg.Register(echoTool("echo", &executed)); err != nil {
+		t.Fatal(err)
+	}
+	client := newFakeClient(func(_ context.Context, _ *llm.ChatRequest) (*llm.ChatResponse, error) {
+		return &llm.ChatResponse{
+			FinishReason: "length",
+			Message: llm.Message{
+				Role: llm.RoleAssistant,
+				ToolCalls: []llm.ToolCall{{
+					ID: "c1", Type: "function",
+					Function: llm.FunctionCall{Name: "echo", Arguments: `{"text":"should-not-run"}`},
+				}},
+			},
+		}, nil
+	})
+	ag := New(client, reg, nil, Options{SystemPrompt: "sys"})
+	_, err := ag.Run(context.Background(), "执行工具")
+	if err == nil || !strings.Contains(err.Error(), "不完整") || !strings.Contains(err.Error(), "length") {
+		t.Fatalf("期望因 finish_reason=length 拒绝执行，实际 err=%v", err)
+	}
+	if atomic.LoadInt32(&executed) != 0 {
+		t.Fatalf("模型输出不完整时不应执行任何工具，实际执行 %d 次", executed)
+	}
+}
+
 func TestAgentStreamingDeltas(t *testing.T) {
 	client := newFakeClient(func(ctx context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
 		return &llm.ChatResponse{Message: llm.Message{

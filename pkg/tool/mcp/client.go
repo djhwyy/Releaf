@@ -309,17 +309,21 @@ func (r *CallToolResult) Text() string {
 
 // CallTool 调用 MCP server 上的指定工具。
 func (c *Client) CallTool(ctx context.Context, name string, arguments json.RawMessage) (*CallToolResult, error) {
-	var args any
-	if len(bytes.TrimSpace(arguments)) == 0 {
-		args = map[string]any{}
+	trimmed := bytes.TrimSpace(arguments)
+	if len(trimmed) == 0 {
+		trimmed = json.RawMessage(`{}`)
 	} else {
-		if err := json.Unmarshal(arguments, &args); err != nil {
+		// 校验合法 JSON 且不经 any/float64 重编码，避免 64 位大整数 ID 精度丢失。
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		var v any
+		if err := dec.Decode(&v); err != nil || !json.Valid(trimmed) {
 			return nil, fmt.Errorf("MCP 工具参数必须是合法 JSON: %w", err)
 		}
 	}
 	result, err := c.call(ctx, "tools/call", map[string]any{
 		"name":      name,
-		"arguments": args,
+		"arguments": json.RawMessage(trimmed),
 	})
 	if err != nil {
 		return nil, err

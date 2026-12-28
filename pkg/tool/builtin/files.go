@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -41,11 +44,15 @@ func newWorkspace(root string) (*workspace, error) {
 	return &workspace{root: clean, realRoot: realRoot}, nil
 }
 
-// resolve 把模型传入的路径限制在工作目录内，并校验符号链接真实目标不越界。
-func (w *workspace) resolve(p string) (string, error) {
+// resolveRel 将模型传入路径归一化为工作目录内的相对路径（slash 分隔），拒绝越界路径。
+// 实际文件访问统一经由 os.OpenRoot 执行，由内核在打开阶段强制约束符号链接与目录边界。
+func (w *workspace) resolveRel(p string) (string, error) {
 	p = strings.TrimSpace(p)
 	if p == "" {
 		return "", fmt.Errorf("path 不能为空")
+	}
+	if strings.ContainsRune(p, 0) {
+		return "", fmt.Errorf("path 包含非法字符")
 	}
 	var abs string
 	if filepath.IsAbs(p) {
@@ -60,47 +67,43 @@ func (w *workspace) resolve(p string) (string, error) {
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("路径 %q 超出工作目录 %s", p, w.root)
 	}
-	if err := w.checkSymlinkWithinRoot(p, abs); err != nil {
-		return "", err
-	}
-	return abs, nil
+	return filepath.ToSlash(rel), nil
 }
 
-func (w *workspace) checkSymlinkWithinRoot(orig, abs string) error {
-	realRoot := w.realRoot
-	if resolved, err := filepath.EvalSymlinks(w.root); err == nil {
-		realRoot = filepath.Clean(resolved)
+func (w *workspace) openRoot() (*os.Root, error) {
+	return os.OpenRoot(w.root)
+}
+
+func mkdirAllInRoot(root *os.Root, relDir string) error {
+	if relDir == "" || relDir == "." {
+		return nil
 	}
-	probe := abs
-	for {
-		if _, err := os.Lstat(probe); err == nil {
-			realProbe, err := filepath.EvalSymlinks(probe)
-			if err != nil {
-				// 悬空软链接：若目标是相对或绝对外部路径则拒绝。
-				if target, readErr := os.Readlink(probe); readErr == nil {
-					resolvedTarget := target
-					if !filepath.IsAbs(resolvedTarget) {
-						resolvedTarget = filepath.Join(filepath.Dir(probe), resolvedTarget)
-					}
-					resolvedTarget = filepath.Clean(resolvedTarget)
-					if r, relErr := filepath.Rel(w.root, resolvedTarget); relErr != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
-						return fmt.Errorf("路径 %q 通过符号链接超出工作目录 %s", orig, w.root)
-					}
+	parts := strings.Split(filepath.ToSlash(relDir), "/")
+	curr := ""
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if curr == "" {
+			curr = part
+		} else {
+			curr += "/" + part
+		}
+		if err := root.Mkdir(curr, 0o755); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				info, statErr := root.Stat(curr)
+				if statErr != nil {
+					return statErr
 				}
-				return nil
+				if !info.IsDir() {
+					return fmt.Errorf("%q 已存在且不是目录", curr)
+				}
+				continue
 			}
-			rel, err := filepath.Rel(realRoot, filepath.Clean(realProbe))
-			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return fmt.Errorf("路径 %q 通过符号链接超出工作目录 %s", orig, w.root)
-			}
-			return nil
+			return err
 		}
-		parent := filepath.Dir(probe)
-		if parent == probe {
-			return nil
-		}
-		probe = parent
 	}
+	return nil
 }
 
 // RegisterAll 注册内置的文件与命令工具。
@@ -147,11 +150,21 @@ func newReadFileTool(w *workspace) tool.Tool {
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return tool.Result{}, fmt.Errorf("参数解析失败: %w", err)
 		}
-		abs, err := w.resolve(args.Path)
+		rel, err := w.resolveRel(args.Path)
 		if err != nil {
 			return tool.Result{}, err
 		}
-		info, err := os.Stat(abs)
+		root, err := w.openRoot()
+		if err != nil {
+			return tool.Result{}, fmt.Errorf("读取文件失败: %w", err)
+		}
+		defer root.Close()
+		f, err := root.Open(rel)
+		if err != nil {
+			return tool.Result{}, fmt.Errorf("读取文件失败: %w", err)
+		}
+		defer f.Close()
+		info, err := f.Stat()
 		if err != nil {
 			return tool.Result{}, fmt.Errorf("读取文件失败: %w", err)
 		}
@@ -161,9 +174,12 @@ func newReadFileTool(w *workspace) tool.Tool {
 		if info.Size() > maxReadFileSize {
 			return tool.Result{}, fmt.Errorf("文件过大（%d 字节，上限 %d），请使用 bash 工具配合 head/sed 分段读取", info.Size(), maxReadFileSize)
 		}
-		data, err := os.ReadFile(abs)
+		data, err := io.ReadAll(io.LimitReader(f, maxReadFileSize+1))
 		if err != nil {
 			return tool.Result{}, fmt.Errorf("读取文件失败: %w", err)
+		}
+		if len(data) > maxReadFileSize {
+			return tool.Result{}, fmt.Errorf("文件过大（超过上限 %d 字节），请使用 bash 工具配合 head/sed 分段读取", maxReadFileSize)
 		}
 		if bytes.IndexByte(data, 0) >= 0 {
 			return tool.Result{}, fmt.Errorf("%q 看起来是二进制文件，无法按文本读取", args.Path)
@@ -231,18 +247,36 @@ func newWriteFileTool(w *workspace) tool.Tool {
 		if args.Content == nil {
 			return tool.Result{}, fmt.Errorf("缺少 content 参数")
 		}
-		abs, err := w.resolve(args.Path)
+		rel, err := w.resolveRel(args.Path)
 		if err != nil {
 			return tool.Result{}, err
 		}
-		if info, statErr := os.Stat(abs); statErr == nil && info.IsDir() {
+		if rel == "." {
 			return tool.Result{}, fmt.Errorf("%q 是目录，不能作为文件写入", args.Path)
 		}
-		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		root, err := w.openRoot()
+		if err != nil {
+			return tool.Result{}, fmt.Errorf("打开工作目录失败: %w", err)
+		}
+		defer root.Close()
+		if info, statErr := root.Stat(rel); statErr == nil && info.IsDir() {
+			return tool.Result{}, fmt.Errorf("%q 是目录，不能作为文件写入", args.Path)
+		}
+		parent := filepath.ToSlash(filepath.Dir(filepath.FromSlash(rel)))
+		if err := mkdirAllInRoot(root, parent); err != nil {
 			return tool.Result{}, fmt.Errorf("创建父目录失败: %w", err)
 		}
-		if err := os.WriteFile(abs, []byte(*args.Content), 0o644); err != nil {
+		f, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
 			return tool.Result{}, fmt.Errorf("写入文件失败: %w", err)
+		}
+		_, writeErr := f.Write([]byte(*args.Content))
+		closeErr := f.Close()
+		if writeErr != nil {
+			return tool.Result{}, fmt.Errorf("写入文件失败: %w", writeErr)
+		}
+		if closeErr != nil {
+			return tool.Result{}, fmt.Errorf("写入文件失败: %w", closeErr)
 		}
 		return tool.TextResult(fmt.Sprintf("已写入 %s（%d 字节）", args.Path, len(*args.Content))), nil
 	})
@@ -280,18 +314,30 @@ func newEditFileTool(w *workspace) tool.Tool {
 		if args.OldText == *args.NewText {
 			return tool.TextResult("old_text 与 new_text 相同，未做修改"), nil
 		}
-		abs, err := w.resolve(args.Path)
+		rel, err := w.resolveRel(args.Path)
 		if err != nil {
 			return tool.Result{}, err
 		}
-		info, err := os.Stat(abs)
+		root, err := w.openRoot()
 		if err != nil {
 			return tool.Result{}, fmt.Errorf("读取文件失败: %w", err)
 		}
+		defer root.Close()
+		f, err := root.Open(rel)
+		if err != nil {
+			return tool.Result{}, fmt.Errorf("读取文件失败: %w", err)
+		}
+		info, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return tool.Result{}, fmt.Errorf("读取文件失败: %w", err)
+		}
 		if info.IsDir() {
+			_ = f.Close()
 			return tool.Result{}, fmt.Errorf("%q 是目录，不能编辑", args.Path)
 		}
-		data, err := os.ReadFile(abs)
+		data, err := io.ReadAll(f)
+		_ = f.Close()
 		if err != nil {
 			return tool.Result{}, fmt.Errorf("读取文件失败: %w", err)
 		}
@@ -312,8 +358,17 @@ func newEditFileTool(w *workspace) tool.Tool {
 		if perm == 0 {
 			perm = 0o644
 		}
-		if err := os.WriteFile(abs, []byte(updated), perm); err != nil {
+		wf, err := root.OpenFile(rel, os.O_WRONLY|os.O_TRUNC, perm)
+		if err != nil {
 			return tool.Result{}, fmt.Errorf("写入文件失败: %w", err)
+		}
+		_, writeErr := wf.Write([]byte(updated))
+		closeErr := wf.Close()
+		if writeErr != nil {
+			return tool.Result{}, fmt.Errorf("写入文件失败: %w", writeErr)
+		}
+		if closeErr != nil {
+			return tool.Result{}, fmt.Errorf("写入文件失败: %w", closeErr)
 		}
 		return tool.TextResult(fmt.Sprintf("已替换 %s 中 %d 处内容", args.Path, replaced)), nil
 	})
@@ -343,16 +398,21 @@ func newListFilesTool(w *workspace) tool.Tool {
 		if strings.TrimSpace(args.Path) == "" {
 			args.Path = "."
 		}
-		abs, err := w.resolve(args.Path)
+		rel, err := w.resolveRel(args.Path)
 		if err != nil {
 			return tool.Result{}, err
 		}
-		info, err := os.Stat(abs)
+		root, err := w.openRoot()
+		if err != nil {
+			return tool.Result{}, fmt.Errorf("读取目录失败: %w", err)
+		}
+		defer root.Close()
+		info, err := root.Stat(rel)
 		if err != nil {
 			return tool.Result{}, fmt.Errorf("读取目录失败: %w", err)
 		}
 		if !info.IsDir() {
-			return tool.TextResult(absDisplay(w, abs)), nil
+			return tool.TextResult(rel), nil
 		}
 		maxEntries := 200
 		if args.MaxEntries != nil && *args.MaxEntries > 0 {
@@ -365,26 +425,36 @@ func newListFilesTool(w *workspace) tool.Tool {
 		var entries []string
 		truncated := false
 		if args.Recursive {
-			_ = filepath.WalkDir(abs, func(path string, d os.DirEntry, walkErr error) error {
+			_ = fs.WalkDir(root.FS(), rel, func(p string, d fs.DirEntry, walkErr error) error {
 				if walkErr != nil {
 					return nil
 				}
-				if path == abs {
+				if p == rel {
 					return nil
+				}
+				if d.Type()&os.ModeSymlink != 0 {
+					if _, statErr := root.Stat(p); statErr != nil {
+						return nil
+					}
 				}
 				if len(entries) >= maxEntries {
 					truncated = true
-					return filepath.SkipAll
+					return fs.SkipAll
 				}
-				rel := absDisplay(w, path)
+				entry := p
 				if d.IsDir() {
-					rel += "/"
+					entry += "/"
 				}
-				entries = append(entries, rel)
+				entries = append(entries, entry)
 				return nil
 			})
 		} else {
-			dirEntries, err := os.ReadDir(abs)
+			dirFile, err := root.Open(rel)
+			if err != nil {
+				return tool.Result{}, fmt.Errorf("读取目录失败: %w", err)
+			}
+			dirEntries, err := dirFile.ReadDir(-1)
+			_ = dirFile.Close()
 			if err != nil {
 				return tool.Result{}, fmt.Errorf("读取目录失败: %w", err)
 			}
@@ -398,12 +468,18 @@ func newListFilesTool(w *workspace) tool.Tool {
 					truncated = true
 					break
 				}
-				full := filepath.Join(abs, name)
-				rel := absDisplay(w, full)
-				if fi, statErr := os.Stat(full); statErr == nil && fi.IsDir() {
-					rel += "/"
+				childRel := name
+				if rel != "." {
+					childRel = rel + "/" + name
 				}
-				entries = append(entries, rel)
+				fi, statErr := root.Stat(childRel)
+				if statErr != nil {
+					continue
+				}
+				if fi.IsDir() {
+					childRel += "/"
+				}
+				entries = append(entries, childRel)
 			}
 		}
 		if len(entries) == 0 {
@@ -415,15 +491,4 @@ func newListFilesTool(w *workspace) tool.Tool {
 		}
 		return tool.TextResult(out), nil
 	})
-}
-
-func absDisplay(w *workspace, abs string) string {
-	rel, err := filepath.Rel(w.root, abs)
-	if err != nil {
-		return abs
-	}
-	if rel == "." {
-		return "."
-	}
-	return filepath.ToSlash(rel)
 }

@@ -6,6 +6,7 @@ package skill
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -201,12 +202,18 @@ func (s *Skill) ReadResource(rel string) (string, error) {
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("resource %q 超出技能目录范围", rel)
 	}
-	full := filepath.Join(s.Dir, clean)
-	inside, err := filepath.Rel(s.Dir, full)
-	if err != nil || inside == ".." || strings.HasPrefix(inside, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("resource %q 超出技能目录范围", rel)
+	// 使用 os.OpenRoot 将打开行为严格限制在技能目录内，防止符号链接逃逸与 TOCTOU。
+	root, err := os.OpenRoot(s.Dir)
+	if err != nil {
+		return "", fmt.Errorf("打开 skill 目录失败: %w", err)
 	}
-	info, err := os.Stat(full)
+	defer root.Close()
+	f, err := root.Open(filepath.ToSlash(clean))
+	if err != nil {
+		return "", fmt.Errorf("读取 skill 资源 %q 失败: %w", rel, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		return "", fmt.Errorf("读取 skill 资源 %q 失败: %w", rel, err)
 	}
@@ -216,9 +223,12 @@ func (s *Skill) ReadResource(rel string) (string, error) {
 	if info.Size() > maxResourceLen {
 		return "", fmt.Errorf("skill 资源 %q 过大（%d 字节，上限 %d）", rel, info.Size(), maxResourceLen)
 	}
-	data, err := os.ReadFile(full)
+	data, err := io.ReadAll(io.LimitReader(f, maxResourceLen+1))
 	if err != nil {
 		return "", fmt.Errorf("读取 skill 资源 %q 失败: %w", rel, err)
+	}
+	if len(data) > maxResourceLen {
+		return "", fmt.Errorf("skill 资源 %q 过大（超过上限 %d 字节）", rel, maxResourceLen)
 	}
 	if bytes.IndexByte(data, 0) >= 0 {
 		return "", fmt.Errorf("skill 资源 %q 看起来是二进制文件，无法按文本加载", rel)

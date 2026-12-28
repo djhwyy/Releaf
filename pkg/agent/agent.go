@@ -405,6 +405,11 @@ func (a *Agent) Run(ctx context.Context, userInput string) (*Result, error) {
 		turnUsage := usagePtr(resp.Usage)
 		addUsage(&usage, resp.Usage)
 		a.calibrateTokens(rawSentTokens, resp.Usage.PromptTokens)
+		if isIncompleteFinish(resp.FinishReason) {
+			err = fmt.Errorf("第 %d 轮模型输出不完整（finish_reason=%s），未执行工具或提交答复", turn, resp.FinishReason)
+			a.emit(Event{Type: EventError, Turn: turn, Error: err.Error(), Usage: turnUsage, DurationMs: llmDurationMs})
+			return &Result{Task: a.state, Turns: turn, Usage: usage}, err
+		}
 
 		assistant := resp.Message
 		assistant.Role = llm.RoleAssistant
@@ -701,9 +706,14 @@ func (a *Agent) maybeAutoCompact(ctx context.Context, turn, overhead int) string
 	}
 	// 二级压缩：待压缩候选达到防抖门槛（阈值的 15%）才触发 LLM 摘要，避免高水位反复抖动。
 	minCandidate := a.opts.AutoCompactTokens * 15 / 100
+	maxSummaryChars := a.opts.AutoCompactTokens * 3
+	if maxSummaryChars < 8000 {
+		maxSummaryChars = 8000
+	}
 	outcome, err := a.ctxmgr.AutoCompactWith(ctx, contextmgr.CompactOptions{
 		KeepRecent:         a.opts.AutoCompactKeepRecent,
 		MinCandidateTokens: minCandidate,
+		MaxSummaryChars:    maxSummaryChars,
 	}, a.summarize)
 	if err != nil {
 		a.emit(Event{Type: EventAutoCompactFailed, Turn: turn, Error: err.Error()})
@@ -734,24 +744,13 @@ func (a *Agent) maybeAutoCompact(ctx context.Context, turn, overhead int) string
 }
 
 func (a *Agent) summarize(ctx context.Context, in contextmgr.CompactInput) (string, error) {
-	transcript := in.Transcript
-	// 极端情况下单条工具结果可能非常大：对摘要输入做头尾保留截断，避免摘要请求本身超长。
-	maxChars := a.opts.AutoCompactTokens * 3
-	if maxChars < 8000 {
-		maxChars = 8000
-	}
-	if r := []rune(transcript); len(r) > maxChars {
-		head := maxChars * 2 / 3
-		tail := maxChars - head
-		transcript = string(r[:head]) + "\n...（中间部分过长已省略）...\n" + string(r[len(r)-tail:])
-	}
 	var prompt strings.Builder
 	if in.ContextBrief != "" {
 		prompt.WriteString(in.ContextBrief)
 		prompt.WriteString("\n\n")
 	}
 	prompt.WriteString("请将以下按 rN 编号的待压缩历史记录压缩为摘要：\n\n")
-	prompt.WriteString(transcript)
+	prompt.WriteString(in.Transcript)
 	req := &llm.ChatRequest{
 		Messages: []llm.Message{
 			{Role: llm.RoleSystem, Content: SummarizeSystemPrompt},
@@ -764,6 +763,9 @@ func (a *Agent) summarize(ctx context.Context, in contextmgr.CompactInput) (stri
 	}
 	if resp == nil {
 		return "", fmt.Errorf("摘要模型返回空响应")
+	}
+	if isIncompleteFinish(resp.FinishReason) {
+		return "", fmt.Errorf("摘要模型输出不完整（finish_reason=%s）", resp.FinishReason)
 	}
 	return resp.Message.Content, nil
 }
@@ -803,4 +805,13 @@ func usagePtr(u llm.Usage) *llm.Usage {
 	}
 	cp := u
 	return &cp
+}
+
+func isIncompleteFinish(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "length", "max_output_tokens", "max_tokens", "content_filter", "incomplete":
+		return true
+	default:
+		return false
+	}
 }

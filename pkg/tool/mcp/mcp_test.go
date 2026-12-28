@@ -126,14 +126,20 @@ func TestMCPHelperProcess(t *testing.T) {
 			}
 		case "tools/call":
 			var p struct {
-				Name      string         `json:"name"`
-				Arguments map[string]any `json:"arguments"`
+				Name      string          `json:"name"`
+				Arguments json.RawMessage `json:"arguments"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
 			if p.Name == "echo" {
-				text, _ := p.Arguments["text"].(string)
+				var m map[string]any
+				_ = json.Unmarshal(p.Arguments, &m)
+				text, _ := m["text"].(string)
 				resp["result"] = map[string]any{
 					"content": []map[string]any{{"type": "text", "text": "echo:" + text}},
+				}
+			} else if p.Name == "raw_args" {
+				resp["result"] = map[string]any{
+					"content": []map[string]any{{"type": "text", "text": string(p.Arguments)}},
 				}
 			} else {
 				resp["result"] = map[string]any{
@@ -219,5 +225,29 @@ func TestMCPClientAndRegisterTools(t *testing.T) {
 	// 幂等 Close
 	if err := client.Close(); err != nil {
 		t.Fatalf("second Close error: %v", err)
+	}
+}
+
+func TestCallToolPreservesLargeIntegerID(t *testing.T) {
+	ctx := context.Background()
+	client, err := Start(ctx, ServerConfig{
+		Name:    "fake",
+		Command: os.Args[0],
+		Args:    []string{"-test.run=^TestMCPHelperProcess$"},
+		Env:     []string{"MCP_HELPER=1"},
+	})
+	if err != nil {
+		t.Fatalf("Start error: %v", err)
+	}
+	defer client.Close()
+
+	const exactID = "9007199254740993"
+	res, err := client.CallTool(ctx, "raw_args", json.RawMessage(`{"order_id":`+exactID+`,"nested":{"uid":`+exactID+`}}`))
+	if err != nil {
+		t.Fatalf("CallTool error: %v", err)
+	}
+	got := res.Text()
+	if !strings.Contains(got, exactID) || strings.Contains(got, "9007199254740992") {
+		t.Fatalf("CallTool 篡改了大整数 ID: got=%s", got)
 	}
 }

@@ -263,7 +263,44 @@ func TestGlobGrepAndSymlinkContainment(t *testing.T) {
 	if r := call(t, reg, "read_file", map[string]any{"path": "pkg/escape.go"}); !r.IsError {
 		t.Fatalf("read_file should reject symlink outside workdir: %+v", r)
 	}
+	if r := call(t, reg, "write_file", map[string]any{"path": "pkg/escape.go", "content": "pwn"}); !r.IsError {
+		t.Fatalf("write_file should reject symlink outside workdir: %+v", r)
+	}
+	if r := call(t, reg, "edit_file", map[string]any{"path": "pkg/escape.go", "old_text": "Hello", "new_text": "Bye"}); !r.IsError {
+		t.Fatalf("edit_file should reject symlink outside workdir: %+v", r)
+	}
 	if r := call(t, reg, "grep", map[string]any{"pattern": "OUTSIDE_SECRET", "path": "pkg/escape.go"}); !r.IsError {
 		t.Fatalf("grep should reject symlink outside workdir: %+v", r)
+	}
+}
+
+func TestGrepLargeFileAndOversizedSkippedNotice(t *testing.T) {
+	reg, dir := newTestRegistry(t)
+	// 1. 超过 4 MiB（4,194,318 字节）的文件现在可直接流式搜到首行目标词
+	large := "TARGET_ON_FIRST_LINE\n" + strings.Repeat("a", 4*1024*1024)
+	if err := os.WriteFile(filepath.Join(dir, "four_mb.log"), []byte(large), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := call(t, reg, "grep", map[string]any{"pattern": "TARGET_ON_FIRST_LINE", "path": "four_mb.log"})
+	if res.IsError || !strings.Contains(res.Content, "four_mb.log:1: TARGET_ON_FIRST_LINE") {
+		t.Fatalf("4 MiB+ file should match line 1: %+v", res)
+	}
+
+	// 2. 当文件真的超过 maxGrepFileSize 上限时：单文件应报错，目录搜索应明确提示未搜索的大文件，绝不静默报“未找到”
+	prev := maxGrepFileSize
+	maxGrepFileSize = 1024
+	t.Cleanup(func() { maxGrepFileSize = prev })
+
+	huge := "NEEDLE_HERE\n" + strings.Repeat("x", 2048)
+	if err := os.WriteFile(filepath.Join(dir, "huge.log"), []byte(huge), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res = call(t, reg, "grep", map[string]any{"pattern": "NEEDLE_HERE", "path": "huge.log"})
+	if !res.IsError || !strings.Contains(res.Content, "未执行搜索") {
+		t.Fatalf("single oversized file should return error: %+v", res)
+	}
+	res = call(t, reg, "grep", map[string]any{"pattern": "NEEDLE_HERE", "path": "."})
+	if res.IsError || !strings.Contains(res.Content, "跳过了") || !strings.Contains(res.Content, "huge.log") || !strings.Contains(res.Content, "未搜索") {
+		t.Fatalf("directory grep must explicitly disclose skipped oversized files: %+v", res)
 	}
 }

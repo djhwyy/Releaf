@@ -465,6 +465,13 @@ func parseResponsesResponse(parsed *responsesResponse, raw []byte) (*ChatRespons
 	if parsed.Status == "failed" {
 		return nil, fmt.Errorf("模型响应状态为 failed; body=%s", truncateString(string(raw), 500))
 	}
+	if parsed.Status == "incomplete" {
+		reason := "unknown"
+		if parsed.IncompleteDetails != nil && parsed.IncompleteDetails.Reason != "" {
+			reason = parsed.IncompleteDetails.Reason
+		}
+		return nil, fmt.Errorf("服务端报告模型响应不完整（reason=%s），未提交本轮输出", reason)
+	}
 
 	var text, reasoning strings.Builder
 	var calls []ToolCall

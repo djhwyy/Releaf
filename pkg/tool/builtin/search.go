@@ -28,6 +28,8 @@ const (
 	maxGrepLineRunes = 400
 )
 
+var maxGrepFileSize int64 = 16 << 20
+
 var defaultSkipDirs = map[string]bool{
 	".git":         true,
 	"node_modules": true,
@@ -71,11 +73,16 @@ func newGlobTool(w *workspace) tool.Tool {
 		if target == "" {
 			target = "."
 		}
-		absRoot, err := w.resolve(target)
+		relRoot, err := w.resolveRel(target)
 		if err != nil {
 			return tool.Result{}, err
 		}
-		info, err := os.Stat(absRoot)
+		root, err := w.openRoot()
+		if err != nil {
+			return tool.Result{}, fmt.Errorf("访问目录失败: %w", err)
+		}
+		defer root.Close()
+		info, err := root.Stat(relRoot)
 		if err != nil {
 			return tool.Result{}, fmt.Errorf("访问目录失败: %w", err)
 		}
@@ -93,20 +100,20 @@ func newGlobTool(w *workspace) tool.Tool {
 		var matches []string
 		truncated := false
 		errStop := errors.New("limit reached")
-		walkErr := filepath.WalkDir(absRoot, func(curr string, d fs.DirEntry, walkErr error) error {
+		walkErr := fs.WalkDir(root.FS(), relRoot, func(curr string, d fs.DirEntry, walkErr error) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			if walkErr != nil {
 				return nil
 			}
-			if curr == absRoot {
+			if curr == relRoot {
 				return nil
 			}
 			if d.Type()&os.ModeSymlink != 0 {
-				if w.checkSymlinkWithinRoot(curr, curr) != nil {
+				if _, statErr := root.Stat(curr); statErr != nil {
 					if d.IsDir() {
-						return filepath.SkipDir
+						return fs.SkipDir
 					}
 					return nil
 				}
@@ -114,27 +121,19 @@ func newGlobTool(w *workspace) tool.Tool {
 			if d.IsDir() {
 				name := d.Name()
 				if defaultSkipDirs[name] && name != explicitSkip {
-					return filepath.SkipDir
+					return fs.SkipDir
 				}
 				return nil
 			}
-			relFromSearch, err := filepath.Rel(absRoot, curr)
-			if err != nil {
-				return nil
-			}
-			relSlash := filepath.ToSlash(relFromSearch)
-			if !matchGlob(pattern, relSlash) {
+			relFromSearch := relativeToSearch(relRoot, curr)
+			if !matchGlob(pattern, relFromSearch) {
 				return nil
 			}
 			if len(matches) >= limit {
 				truncated = true
 				return errStop
 			}
-			relFromWorkdir, err := filepath.Rel(w.root, curr)
-			if err != nil {
-				relFromWorkdir = relFromSearch
-			}
-			matches = append(matches, filepath.ToSlash(relFromWorkdir))
+			matches = append(matches, curr)
 			return nil
 		})
 		if walkErr != nil && !errors.Is(walkErr, errStop) {
@@ -214,11 +213,16 @@ func newGrepTool(w *workspace) tool.Tool {
 		if target == "" {
 			target = "."
 		}
-		absTarget, err := w.resolve(target)
+		relTarget, err := w.resolveRel(target)
 		if err != nil {
 			return tool.Result{}, err
 		}
-		info, err := os.Stat(absTarget)
+		root, err := w.openRoot()
+		if err != nil {
+			return tool.Result{}, fmt.Errorf("访问路径失败: %w", err)
+		}
+		defer root.Close()
+		info, err := root.Stat(relTarget)
 		if err != nil {
 			return tool.Result{}, fmt.Errorf("访问路径失败: %w", err)
 		}
@@ -238,25 +242,44 @@ func newGrepTool(w *workspace) tool.Tool {
 		matchedCount := 0
 		matchedFiles := 0
 		truncated := false
+		skippedLargeCount := 0
+		var skippedLargeSamples []string
 		errStop := errors.New("limit reached")
 
-		searchOne := func(filePath, relFromSearch string) error {
+		recordSkippedLarge := func(displayPath string) {
+			skippedLargeCount++
+			if len(skippedLargeSamples) < 5 {
+				skippedLargeSamples = append(skippedLargeSamples, displayPath)
+			}
+		}
+
+		searchOne := func(relPath, relFromSearch string, explicitFile bool) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			if fileGlob != "" && !matchFileGlob(fileGlob, relFromSearch) {
 				return nil
 			}
-			fi, err := os.Stat(filePath)
-			if err != nil || fi.IsDir() || fi.Size() > maxReadFileSize {
+			f, err := root.Open(relPath)
+			if err != nil {
+				if explicitFile {
+					return fmt.Errorf("打开文件失败: %w", err)
+				}
 				return nil
 			}
-			relFromWorkdir, err := filepath.Rel(w.root, filePath)
-			if err != nil {
-				relFromWorkdir = relFromSearch
+			defer f.Close()
+			fi, err := f.Stat()
+			if err != nil || fi.IsDir() {
+				return nil
 			}
-			displayPath := filepath.ToSlash(relFromWorkdir)
-			hits, hitTruncated, err := grepFile(ctx, filePath, displayPath, re, args.FilesOnly, ctxLines, limit-matchedCount, &out)
+			if fi.Size() > maxGrepFileSize {
+				if explicitFile {
+					return fmt.Errorf("文件 %q 过大（%d 字节，上限 %d），未执行搜索；请使用 bash 配合 rg/head/sed 分段排查", relPath, fi.Size(), maxGrepFileSize)
+				}
+				recordSkippedLarge(relPath)
+				return nil
+			}
+			hits, hitTruncated, err := grepFile(ctx, f, relPath, re, args.FilesOnly, ctxLines, limit-matchedCount, &out)
 			if err != nil {
 				return err
 			}
@@ -272,25 +295,25 @@ func newGrepTool(w *workspace) tool.Tool {
 		}
 
 		if !info.IsDir() {
-			if err := searchOne(absTarget, filepath.Base(absTarget)); err != nil && !errors.Is(err, errStop) {
+			if err := searchOne(relTarget, path.Base(relTarget), true); err != nil && !errors.Is(err, errStop) {
 				return tool.Result{}, err
 			}
 		} else {
 			explicitSkip := explicitDirPrefix(fileGlob)
-			walkErr := filepath.WalkDir(absTarget, func(curr string, d fs.DirEntry, walkErr error) error {
+			walkErr := fs.WalkDir(root.FS(), relTarget, func(curr string, d fs.DirEntry, walkErr error) error {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
 				if walkErr != nil {
 					return nil
 				}
-				if curr == absTarget {
+				if curr == relTarget {
 					return nil
 				}
 				if d.Type()&os.ModeSymlink != 0 {
-					if w.checkSymlinkWithinRoot(curr, curr) != nil {
+					if _, statErr := root.Stat(curr); statErr != nil {
 						if d.IsDir() {
-							return filepath.SkipDir
+							return fs.SkipDir
 						}
 						return nil
 					}
@@ -298,22 +321,29 @@ func newGrepTool(w *workspace) tool.Tool {
 				if d.IsDir() {
 					name := d.Name()
 					if defaultSkipDirs[name] && name != explicitSkip {
-						return filepath.SkipDir
+						return fs.SkipDir
 					}
 					return nil
 				}
-				relFromSearch, err := filepath.Rel(absTarget, curr)
-				if err != nil {
-					return nil
-				}
-				return searchOne(curr, filepath.ToSlash(relFromSearch))
+				return searchOne(curr, relativeToSearch(relTarget, curr), false)
 			})
 			if walkErr != nil && !errors.Is(walkErr, errStop) {
 				return tool.Result{}, fmt.Errorf("搜索内容失败: %w", walkErr)
 			}
 		}
 
+		skippedNotice := ""
+		if skippedLargeCount > 0 {
+			sample := strings.Join(skippedLargeSamples, "、")
+			if skippedLargeCount > len(skippedLargeSamples) {
+				sample += " 等"
+			}
+			skippedNotice = fmt.Sprintf("跳过了 %d 个超过 %d 字节的大文件（未搜索）：%s", skippedLargeCount, maxGrepFileSize, sample)
+		}
 		if matchedCount == 0 {
+			if skippedNotice != "" {
+				return tool.TextResult("未在已扫描文件中找到匹配内容；但" + skippedNotice + "。"), nil
+			}
 			return tool.TextResult("未找到匹配内容"), nil
 		}
 		if args.FilesOnly {
@@ -329,20 +359,24 @@ func newGrepTool(w *workspace) tool.Tool {
 				fmt.Fprintf(&out, "共 %d 条匹配（%d 个文件）。", matchedCount, matchedFiles)
 			}
 		}
+		if skippedNotice != "" {
+			fmt.Fprintf(&out, "（另有%s）", skippedNotice)
+		}
 		return tool.TextResult(out.String()), nil
 	})
 }
 
-func grepFile(ctx context.Context, absPath, displayPath string, re *regexp.Regexp, filesOnly bool, ctxLines, remain int, out *strings.Builder) (hits int, truncated bool, err error) {
+func relativeToSearch(relRoot, curr string) string {
+	if relRoot == "." {
+		return curr
+	}
+	return strings.TrimPrefix(curr, relRoot+"/")
+}
+
+func grepFile(ctx context.Context, f *os.File, displayPath string, re *regexp.Regexp, filesOnly bool, ctxLines, remain int, out *strings.Builder) (hits int, truncated bool, err error) {
 	if remain <= 0 {
 		return 0, true, nil
 	}
-	f, err := os.Open(absPath)
-	if err != nil {
-		return 0, false, nil
-	}
-	defer f.Close()
-
 	// 快速检测二进制文件（前 8KB 含 NUL 字节即跳过）。
 	var probe [8192]byte
 	n, readErr := f.Read(probe[:])
@@ -356,9 +390,16 @@ func grepFile(ctx context.Context, absPath, displayPath string, re *regexp.Regex
 		return 0, false, nil
 	}
 
-	reader := bufio.NewReaderSize(f, 32*1024)
-	var lines []string
-	var matchIdx []int
+	// 流式按行扫描：ctxLines==0 时 O(1) 内存；ctxLines>0 时只保留最多 ctxLines 行前置窗口。
+	reader := bufio.NewReaderSize(io.LimitReader(f, maxGrepFileSize), 32*1024)
+	type bufferedLine struct {
+		num  int
+		text string
+	}
+	var before []bufferedLine
+	lineNum := 0
+	afterRemain := 0
+	lastPrinted := -1
 	for {
 		if ctx.Err() != nil {
 			return 0, false, ctx.Err()
@@ -370,62 +411,53 @@ func grepFile(ctx context.Context, absPath, displayPath string, re *regexp.Regex
 		if line == "" && err == io.EOF {
 			break
 		}
+		lineNum++
 		trimmed := strings.TrimRight(line, "\r\n")
-		idx := len(lines)
 		if re.MatchString(trimmed) {
 			if filesOnly {
 				out.WriteString(displayPath)
 				out.WriteByte('\n')
 				return 1, false, nil
 			}
-			matchIdx = append(matchIdx, idx)
-		}
-		if ctxLines > 0 || !filesOnly {
-			lines = append(lines, trimmed)
+			if hits >= remain {
+				truncated = true
+				break
+			}
+			if ctxLines > 0 {
+				for _, prev := range before {
+					if prev.num <= lastPrinted {
+						continue
+					}
+					if lastPrinted > 0 && prev.num > lastPrinted+1 {
+						out.WriteString("--\n")
+					}
+					fmt.Fprintf(out, "%s-%d- %s\n", displayPath, prev.num, truncateGrepLine(prev.text))
+					lastPrinted = prev.num
+				}
+				before = before[:0]
+				if lastPrinted > 0 && lineNum > lastPrinted+1 {
+					out.WriteString("--\n")
+				}
+			}
+			fmt.Fprintf(out, "%s:%d: %s\n", displayPath, lineNum, truncateGrepLine(trimmed))
+			lastPrinted = lineNum
+			hits++
+			afterRemain = ctxLines
+		} else if afterRemain > 0 {
+			fmt.Fprintf(out, "%s-%d- %s\n", displayPath, lineNum, truncateGrepLine(trimmed))
+			lastPrinted = lineNum
+			afterRemain--
+		} else if ctxLines > 0 {
+			before = append(before, bufferedLine{num: lineNum, text: trimmed})
+			if len(before) > ctxLines {
+				before = before[1:]
+			}
 		}
 		if err == io.EOF {
 			break
 		}
 	}
-	if len(matchIdx) == 0 {
-		return 0, false, nil
-	}
-	if len(matchIdx) > remain {
-		matchIdx = matchIdx[:remain]
-		truncated = true
-	}
-	if ctxLines == 0 {
-		for _, idx := range matchIdx {
-			fmt.Fprintf(out, "%s:%d: %s\n", displayPath, idx+1, truncateGrepLine(lines[idx]))
-		}
-		return len(matchIdx), truncated, nil
-	}
-	isMatch := make(map[int]bool, len(matchIdx))
-	printed := make(map[int]bool)
-	for _, idx := range matchIdx {
-		isMatch[idx] = true
-	}
-	lastPrinted := -2
-	for _, idx := range matchIdx {
-		start := max(0, idx-ctxLines)
-		end := min(len(lines)-1, idx+ctxLines)
-		if lastPrinted >= 0 && start > lastPrinted+1 {
-			out.WriteString("--\n")
-		}
-		for i := start; i <= end; i++ {
-			if printed[i] {
-				continue
-			}
-			printed[i] = true
-			sep := "-"
-			if isMatch[i] {
-				sep = ":"
-			}
-			fmt.Fprintf(out, "%s%s%d%s %s\n", displayPath, sep, i+1, sep, truncateGrepLine(lines[i]))
-			lastPrinted = i
-		}
-	}
-	return len(matchIdx), truncated, nil
+	return hits, truncated, nil
 }
 
 func truncateGrepLine(s string) string {

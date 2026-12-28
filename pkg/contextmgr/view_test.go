@@ -432,3 +432,66 @@ func TestAutoCompactWithContextBriefChronologyAndAntiThrashing(t *testing.T) {
 		t.Fatalf("无候选记录应返回 SkipNoCandidates: out=%+v err=%v", out, err)
 	}
 }
+
+func TestAutoCompactRespectsMaxSummaryCharsWithoutDroppingUnseenRecords(t *testing.T) {
+	m := New()
+	m.AppendUser("排查线上报错")
+	assistant(m, strings.Repeat("较早的探索记录A。", 40))
+	assistant(m, "唯一一次失败回执_MUST_STAY："+strings.Repeat("关键错误上下文。", 40))
+	assistant(m, strings.Repeat("后续尝试记录C。", 40))
+	m.AppendUser("继续定位")
+
+	// 预算只够装入 r2，装不下 r2+r3：应只摘要并移出 r2，r3（失败回执）与 r4 必须继续留在工作视图。
+	var gotIn CompactInput
+	out, err := m.AutoCompactWith(context.Background(), CompactOptions{
+		KeepRecent:      1,
+		MaxSummaryChars: 500,
+	}, func(_ context.Context, in CompactInput) (string, error) {
+		gotIn = in
+		return "r2 探索已完成", nil
+	})
+	if err != nil || !out.Changed {
+		t.Fatalf("AutoCompactWith failed: out=%+v err=%v", out, err)
+	}
+	if !slices.Equal(gotIn.Refs, []int{2}) {
+		t.Fatalf("期望只送审 [2]，实际 Refs=%v", gotIn.Refs)
+	}
+	if !strings.Contains(gotIn.Transcript, "=== r2 ===") || strings.Contains(gotIn.Transcript, "=== r3 ===") {
+		t.Fatalf("摘要输入越界包含未选中记录: %s", gotIn.Transcript)
+	}
+	visible := FormatTranscript(m.Messages())
+	if strings.Contains(visible, "较早的探索记录A") {
+		t.Fatal("已送审的 r2 应被移出工作视图")
+	}
+	if !strings.Contains(visible, "唯一一次失败回执_MUST_STAY") || !strings.Contains(visible, "后续尝试记录C") {
+		t.Fatalf("未送审的 r3/r4 不应被移出工作视图: %s", visible)
+	}
+
+	// 单条记录自身超过 MaxSummaryChars 时：对该条记录的工具回执降级为首尾预览送审，且后续记录仍不被移出。
+	m2 := New()
+	m2.AppendUser("分析大回执")
+	big := "头部错误A" + strings.Repeat("填充正文。", 600) + "尾部结论Z"
+	m2.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "c1", Function: llm.FunctionCall{Name: "bash"}}}})
+	if err := m2.AppendToolResult("c1", "bash", big); err != nil {
+		t.Fatal(err)
+	}
+	assistant(m2, "后续不可丢失的记录")
+	m2.AppendUser("继续")
+	var gotBig CompactInput
+	out2, err := m2.AutoCompactWith(context.Background(), CompactOptions{
+		KeepRecent:      1,
+		MaxSummaryChars: 1200,
+	}, func(_ context.Context, in CompactInput) (string, error) {
+		gotBig = in
+		return "已处理大回执 r2", nil
+	})
+	if err != nil || !out2.Changed {
+		t.Fatalf("单条超大记录压缩失败: out=%+v err=%v", out2, err)
+	}
+	if !slices.Equal(gotBig.Refs, []int{2}) || !strings.Contains(gotBig.Transcript, "头部错误A") || !strings.Contains(gotBig.Transcript, "尾部结论Z") {
+		t.Fatalf("单条超大记录未按首尾预览送审: refs=%v transcript=%s", gotBig.Refs, gotBig.Transcript)
+	}
+	if !strings.Contains(FormatTranscript(m2.Messages()), "后续不可丢失的记录") {
+		t.Fatal("未被送审的 r3 不应被移出")
+	}
+}

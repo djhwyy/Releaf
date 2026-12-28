@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/djhwyy/Releaf/pkg/llm"
 )
@@ -341,6 +342,9 @@ const (
 type CompactOptions struct {
 	KeepRecent         int
 	MinCandidateTokens int
+	// MaxSummaryChars 限制单次送给摘要模型的记录总字符数（<=0 不限制）。
+	// 超限时按完整记录边界截取前缀子集，确保未送审的记录不会被移出工作视图。
+	MaxSummaryChars int
 }
 
 // CompactInput 打包传给摘要模型的只读背景与按 rN 编号的待压缩记录。
@@ -461,18 +465,18 @@ func (m *Manager) AutoCompactWith(ctx context.Context, opts CompactOptions, summ
 		}
 		return CompactOutcome{Skip: SkipNoCandidates}, nil
 	}
-	msgs := m.messages(ids)
+	selectedIDs, summaryMsgs, transcript := m.selectSummaryBatch(ids, opts.MaxSummaryChars)
+	msgs := m.messages(selectedIDs)
 	rawCandTokens := EstimateTokens(msgs)
 	scaledCandTokens := m.scaleTokens(rawCandTokens)
 	if opts.MinCandidateTokens > 0 && scaledCandTokens < opts.MinCandidateTokens {
 		return CompactOutcome{Skip: SkipTooSmall, CandidateTokens: scaledCandTokens}, nil
 	}
-	summaryMsgs := m.projectMessages(ids, false)
 	in := CompactInput{
 		ContextBrief: m.compactContextBrief(),
-		Transcript:   m.formatNumberedTranscript(ids),
+		Transcript:   transcript,
 		Messages:     llm.CloneMessages(summaryMsgs),
-		Refs:         slices.Clone(ids),
+		Refs:         slices.Clone(selectedIDs),
 	}
 	text, err := summarize(ctx, in)
 	if err != nil {
@@ -484,11 +488,45 @@ func (m *Manager) AutoCompactWith(ctx context.Context, opts CompactOptions, summ
 	if EstimateTextTokens("[工作摘要]\n"+text)+4 >= rawCandTokens {
 		return CompactOutcome{Skip: SkipSummaryNotShorter, CandidateTokens: scaledCandTokens}, nil
 	}
-	mut, err := m.edit(Edit{Exclude: ids, Summary: text}, "auto_compact")
+	mut, err := m.edit(Edit{Exclude: selectedIDs, Summary: text}, "auto_compact")
 	if err != nil {
 		return CompactOutcome{CandidateTokens: scaledCandTokens}, err
 	}
 	return CompactOutcome{Mutation: mut, Changed: true, CandidateTokens: scaledCandTokens}, nil
+}
+
+// selectSummaryBatch 按整条记录边界选择本次送给摘要模型的候选前缀。
+// 若首条记录自身已超过 maxChars，则将该记录各回执降级为首尾预览后单独送审，避免跨记录盲切丢失中间记录。
+func (m *Manager) selectSummaryBatch(ids []int, maxChars int) (selected []int, summaryMsgs []*llm.Message, transcript string) {
+	var b strings.Builder
+	totalRunes := 0
+	for _, id := range ids {
+		recMsgs := m.projectMessages([]int{id}, false)
+		chunk := fmt.Sprintf("=== r%d ===\n%s", id, FormatTranscript(recMsgs))
+		chunkRunes := utf8.RuneCountInString(chunk)
+		if maxChars > 0 {
+			if len(selected) > 0 && totalRunes+chunkRunes > maxChars {
+				break
+			}
+			if len(selected) == 0 && chunkRunes > maxChars {
+				var foldedMsgs []*llm.Message
+				for slot, msg := range m.records[id-1].Messages {
+					foldedMsgs = append(foldedMsgs, visibleMessage(id, slot, msg, true))
+				}
+				recMsgs = foldedMsgs
+				chunk = fmt.Sprintf("=== r%d ===\n%s", id, FormatTranscript(recMsgs))
+				selected = append(selected, id)
+				summaryMsgs = append(summaryMsgs, recMsgs...)
+				b.WriteString(chunk)
+				break
+			}
+		}
+		selected = append(selected, id)
+		summaryMsgs = append(summaryMsgs, recMsgs...)
+		b.WriteString(chunk)
+		totalRunes += chunkRunes
+	}
+	return selected, summaryMsgs, b.String()
 }
 
 func (m *Manager) compactContextBrief() string {
@@ -516,15 +554,6 @@ func (m *Manager) compactContextBrief() string {
 		}
 	}
 	return strings.TrimSpace(b.String())
-}
-
-func (m *Manager) formatNumberedTranscript(ids []int) string {
-	var b strings.Builder
-	for _, id := range ids {
-		fmt.Fprintf(&b, "=== r%d ===\n", id)
-		b.WriteString(FormatTranscript(m.projectMessages([]int{id}, false)))
-	}
-	return b.String()
 }
 
 func FormatTranscript(msgs []*llm.Message) string {

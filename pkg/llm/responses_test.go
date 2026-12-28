@@ -201,3 +201,29 @@ func TestResponsesClientStreamText(t *testing.T) {
 		t.Fatalf("resp = %+v", resp)
 	}
 }
+
+func TestResponsesNonStreamRejectsIncomplete(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id":"resp_inc",
+			"status":"incomplete",
+			"incomplete_details":{"reason":"max_output_tokens"},
+			"output":[
+				{"type":"function_call","call_id":"call_1","name":"bash","arguments":"{\"command\":\"rm -rf"}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	client := NewOpenAIClient(OpenAIConfig{BaseURL: srv.URL + "/v1", Model: "gpt-test", WireAPI: "responses"})
+	resp, err := client.Chat(context.Background(), &ChatRequest{
+		Messages: []Message{{Role: RoleUser, Content: "test"}},
+	})
+	if err == nil || resp != nil {
+		t.Fatalf("非流式 incomplete 响应不应返回成功或工具调用: resp=%+v err=%v", resp, err)
+	}
+	if !strings.Contains(err.Error(), "不完整") || !strings.Contains(err.Error(), "max_output_tokens") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}

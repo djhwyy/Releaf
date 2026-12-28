@@ -263,3 +263,33 @@ func TestSkillTools(t *testing.T) {
 		t.Fatalf("missing resource = %+v", res)
 	}
 }
+
+func TestSkillReadResourceRejectsSymlinkEscape(t *testing.T) {
+	root := t.TempDir()
+	skillDir := filepath.Join(root, "alpha")
+	if err := os.MkdirAll(filepath.Join(skillDir, "references"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: alpha\ndescription: demo\n---\nbody\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secret, []byte("TOP_SECRET"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(skillDir, "references", "escape.md")); err != nil {
+		t.Fatal(err)
+	}
+	set, err := Discover(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk, ok := set.Get("alpha")
+	if !ok {
+		t.Fatal("missing alpha skill")
+	}
+	if content, err := sk.ReadResource("references/escape.md"); err == nil || strings.Contains(content, "TOP_SECRET") {
+		t.Fatalf("ReadResource 应拒绝指向技能目录外的软链接: content=%q err=%v", content, err)
+	}
+}
