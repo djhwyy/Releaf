@@ -56,6 +56,11 @@ func (m *Manager) Restore(data []byte) error {
 				return fmt.Errorf("视图保护引用 %d 无效", id)
 			}
 		}
+		for _, id := range v.Folded {
+			if !seen[id] {
+				return fmt.Errorf("视图折叠引用 %d 无效", id)
+			}
+		}
 	}
 	active := map[int]bool{}
 	for _, id := range s.Active.Refs {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -32,6 +33,7 @@ type OpenAIConfig struct {
 	HTTPClient         *http.Client
 	MaxRetries         int
 	RetryBackoff       time.Duration
+	RequestTimeout     time.Duration
 	ExtraHeaders       map[string]string
 	DefaultTemperature *float64
 	DefaultMaxTokens   int
@@ -61,6 +63,9 @@ func NewOpenAIClient(cfg OpenAIConfig) *OpenAIClient {
 	if cfg.RetryBackoff <= 0 {
 		cfg.RetryBackoff = time.Second
 	}
+	if cfg.RequestTimeout <= 0 {
+		cfg.RequestTimeout = 5 * time.Minute
+	}
 	wire := strings.ToLower(strings.TrimSpace(cfg.WireAPI))
 	if wire == "chat" || wire == "chat_completion" || wire == "chatcomp" {
 		wire = WireAPIChatCompletions
@@ -89,6 +94,10 @@ func (c *OpenAIClient) Model() string { return c.cfg.Model }
 
 // Chat 发起非流式模型调用。
 func (c *OpenAIClient) Chat(ctx context.Context, req *ChatRequest) (*ChatResponse, error) {
+	return c.withRetries(ctx, func(attempt context.Context) (*ChatResponse, error) { return c.chatOnce(attempt, req) })
+}
+
+func (c *OpenAIClient) chatOnce(ctx context.Context, req *ChatRequest) (*ChatResponse, error) {
 	if c.cfg.WireAPI == WireAPIResponses {
 		return c.chatResponses(ctx, req)
 	}
@@ -110,6 +119,10 @@ func (c *OpenAIClient) Chat(ctx context.Context, req *ChatRequest) (*ChatRespons
 
 // StreamChat 发起流式模型调用，并在收到增量时回调 onDelta；最终返回组装完成的完整响应。
 func (c *OpenAIClient) StreamChat(ctx context.Context, req *ChatRequest, onDelta func(StreamDelta)) (*ChatResponse, error) {
+	return c.withRetries(ctx, func(attempt context.Context) (*ChatResponse, error) { return c.streamOnce(attempt, req, onDelta) })
+}
+
+func (c *OpenAIClient) streamOnce(ctx context.Context, req *ChatRequest, onDelta func(StreamDelta)) (*ChatResponse, error) {
 	if c.cfg.WireAPI == WireAPIResponses {
 		return c.streamChatResponses(ctx, req, onDelta)
 	}
@@ -190,6 +203,9 @@ func (c *OpenAIClient) StreamChat(ctx context.Context, req *ChatRequest, onDelta
 		}
 	}
 
+	if !done && finishReason == "" {
+		return nil, fmt.Errorf("模型流未收到结束标记: %w", io.ErrUnexpectedEOF)
+	}
 	return acc.response(finishReason, usage), nil
 }
 
@@ -202,7 +218,7 @@ func (c *OpenAIClient) handleStreamData(data string, acc *streamAccumulator, usa
 		return false, &APIError{Message: chunk.Error.Message, Type: chunk.Error.Type, Code: formatAny(chunk.Error.Code), Body: data}
 	}
 	if chunk.Usage != nil {
-		*usage = *chunk.Usage
+		*usage = chunk.Usage.toUsage()
 	}
 	if len(chunk.Choices) == 0 {
 		return false, nil
@@ -303,51 +319,64 @@ func (c *OpenAIClient) buildPayload(req *ChatRequest, stream bool) ([]byte, erro
 }
 
 func (c *OpenAIClient) doPost(ctx context.Context, payload []byte, stream bool) (*http.Response, error) {
-	attempts := c.cfg.MaxRetries + 1
-	var lastErr error
-	for attempt := 0; attempt < attempts; attempt++ {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
+	}
+	if stream {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+	for k, v := range c.cfg.ExtraHeaders {
+		req.Header.Set(k, v)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("请求模型接口失败: %w", err)
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return resp, nil
+	}
+	apiErr := readAPIError(resp)
+	_ = resp.Body.Close()
+	return nil, apiErr
+}
+
+// The attempt context remains live through response decoding, not just receipt of headers.
+func (c *OpenAIClient) withRetries(ctx context.Context, once func(context.Context) (*ChatResponse, error)) (*ChatResponse, error) {
+	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
-		if err != nil {
+		attemptCtx, cancel := context.WithTimeout(ctx, c.cfg.RequestTimeout)
+		out, err := once(attemptCtx)
+		expired := attemptCtx.Err() == context.DeadlineExceeded
+		cancel()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var apiErr *APIError
+		var netErr net.Error
+		httpError := errors.As(err, &apiErr)
+		if expired && !httpError {
+			err = fmt.Errorf("模型请求第 %d 次尝试超时（%s）: %w", attempt+1, c.cfg.RequestTimeout, context.DeadlineExceeded)
+		}
+		if err == nil {
+			return out, nil
+		}
+		retry := expired || errors.As(err, &netErr) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+		if httpError {
+			retry = retryableStatus(apiErr.StatusCode)
+		}
+		if !retry || attempt == c.cfg.MaxRetries {
 			return nil, err
 		}
-		req.Header.Set("Content-Type", "application/json")
-		if c.cfg.APIKey != "" {
-			req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
-		}
-		if stream {
-			req.Header.Set("Accept", "text/event-stream")
-		}
-		for k, v := range c.cfg.ExtraHeaders {
-			req.Header.Set(k, v)
-		}
-
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			lastErr = err
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if attempt == attempts-1 {
-				return nil, fmt.Errorf("请求模型接口失败: %w", err)
-			}
-			if sleepErr := sleepCtx(ctx, c.backoff(attempt)); sleepErr != nil {
-				return nil, sleepErr
-			}
-			continue
-		}
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return resp, nil
-		}
-		apiErr := readAPIError(resp)
-		_ = resp.Body.Close()
-		if !retryableStatus(resp.StatusCode) || attempt == attempts-1 {
-			return nil, apiErr
-		}
 		wait := c.backoff(attempt)
-		if apiErr.RetryAfter > 0 {
+		if httpError && apiErr.RetryAfter > 0 {
 			wait = apiErr.RetryAfter
 			if wait > 30*time.Second {
 				wait = 30 * time.Second
@@ -356,12 +385,7 @@ func (c *OpenAIClient) doPost(ctx context.Context, payload []byte, stream bool) 
 		if sleepErr := sleepCtx(ctx, wait); sleepErr != nil {
 			return nil, sleepErr
 		}
-		lastErr = apiErr
 	}
-	if lastErr == nil {
-		lastErr = errors.New("请求模型接口失败")
-	}
-	return nil, lastErr
 }
 
 func (c *OpenAIClient) backoff(attempt int) time.Duration {
@@ -477,7 +501,7 @@ func parseChatResponse(body []byte) (*ChatResponse, error) {
 	return &ChatResponse{
 		Message:      msg,
 		FinishReason: ch.FinishReason,
-		Usage:        parsed.Usage,
+		Usage:        parsed.Usage.toUsage(),
 	}, nil
 }
 
@@ -560,12 +584,39 @@ type apiErrorBody struct {
 	Code    any    `json:"code"`
 }
 
+type apiUsage struct {
+	PromptTokens        int `json:"prompt_tokens"`
+	CompletionTokens    int `json:"completion_tokens"`
+	TotalTokens         int `json:"total_tokens"`
+	PromptTokensDetails *struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	// 兼容 DeepSeek 及部分兼容网关的顶层缓存字段。
+	PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
+	CachedTokens         int `json:"cached_tokens"`
+}
+
+func (u apiUsage) toUsage() Usage {
+	cached := u.CachedTokens
+	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens > 0 {
+		cached = u.PromptTokensDetails.CachedTokens
+	} else if u.PromptCacheHitTokens > 0 {
+		cached = u.PromptCacheHitTokens
+	}
+	return Usage{
+		PromptTokens:     u.PromptTokens,
+		CachedTokens:     cached,
+		CompletionTokens: u.CompletionTokens,
+		TotalTokens:      u.TotalTokens,
+	}
+}
+
 type apiChatResponse struct {
 	Choices []struct {
 		Message      apiMessage `json:"message"`
 		FinishReason string     `json:"finish_reason"`
 	} `json:"choices"`
-	Usage Usage         `json:"usage"`
+	Usage apiUsage      `json:"usage"`
 	Error *apiErrorBody `json:"error"`
 }
 
@@ -637,7 +688,7 @@ type apiStreamChunk struct {
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
-	Usage *Usage        `json:"usage"`
+	Usage *apiUsage     `json:"usage"`
 	Error *apiErrorBody `json:"error"`
 }
 

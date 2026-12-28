@@ -27,7 +27,7 @@ func TestReviewReservesVerdictRound(t *testing.T) {
 				call := llm.ToolCall{Type: "function", Function: llm.FunctionCall{Name: "review_read", Arguments: `{"ref":"r1"}`}}
 				msg := llm.Message{ToolCalls: []llm.ToolCall{call}}
 				if round == 100 {
-					if !strings.Contains(req.Messages[0].Content, "第 100/100 轮") {
+					if !strings.Contains(req.Messages[len(req.Messages)-1].Content, "第 100/100 轮") {
 						t.Fatal("未提供最后一轮提示")
 					}
 					if !tc.illegalCall {
@@ -39,7 +39,7 @@ func TestReviewReservesVerdictRound(t *testing.T) {
 			a := New(client, nil, nil, Options{OnEvent: func(e Event) { events = append(events, e) }})
 			a.state = &TaskState{FirstRef: 1, Objective: "读取仓库"}
 			a.ctxmgr.AppendUser(strings.Repeat("证据", 500))
-			got := a.reviewDelivery(context.Background(), 24, "尝试读取", task.Check{Status: task.Complete}, &llm.Usage{})
+			got := a.reviewDelivery(context.Background(), 24, "尝试读取", &llm.Usage{})
 			if got.Status != task.Blocked || round != 100 {
 				t.Fatal(got, round)
 			}
@@ -70,12 +70,12 @@ func TestReviewReservesVerdictRound(t *testing.T) {
 }
 
 func TestIndependentReviewWithoutMandatoryChecklist(t *testing.T) {
-	n, reviews, objectiveChecks := 0, 0, 0
+	n, reviews := 0, 0
 	c := newFakeClient(func(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
 		m := llm.Message{}
 		if strings.HasPrefix(req.Messages[0].Content, reviewPrompt) {
 			reviews++
-			if len(req.Messages) != 2 || len(req.Tools) != 2 || !strings.Contains(req.Messages[1].Content, "给出两种颜色") {
+			if len(req.Messages) != 3 || len(req.Tools) != 2 || !strings.Contains(req.Messages[1].Content, "给出两种颜色") {
 				t.Fatal("审查输入未隔离或丢失任务要求")
 			}
 			m.Content = `{"status":"needs_repair","reason":"只有一种颜色"}`
@@ -86,7 +86,7 @@ func TestIndependentReviewWithoutMandatoryChecklist(t *testing.T) {
 			n++
 			switch n {
 			case 1:
-				m.Content = "已完成"
+				m = submit("已完成")
 			case 2, 3:
 				args := `{"items":["有颜色示例"],"reason":"初始目标"}`
 				if n == 3 {
@@ -94,22 +94,22 @@ func TestIndependentReviewWithoutMandatoryChecklist(t *testing.T) {
 				}
 				m.ToolCalls = []llm.ToolCall{{Type: "function", Function: llm.FunctionCall{Name: checklistTool, Arguments: args}}}
 			case 4:
-				m.Content = "红色"
+				m = submit("红色")
 			case 5:
 				if !strings.Contains(req.Messages[len(req.Messages)-1].Content, "只有一种颜色") {
 					t.Fatal("缺少审查反馈")
 				}
-				m.Content = "红色、蓝色"
+				m = submit("红色、蓝色")
 			default:
 				t.Fatal("无预期的模型调用")
 			}
 		}
 		return &llm.ChatResponse{Message: m}, nil
 	})
-	opts := Options{MaxTurns: 5, Task: &TaskOptions{Independent: true, Verify: func(context.Context) task.Check { objectiveChecks++; return task.Check{Status: task.Complete} }}}
+	opts := Options{MaxTurns: 5, Task: &TaskOptions{}}
 	a := New(c, nil, nil, opts)
 	r, err := a.Run(context.Background(), "给出两种颜色")
-	if err != nil || r.Task.Status != task.Complete || r.Task.Checks != 3 || objectiveChecks != 3 || reviews != 3 || len(r.Task.Revisions) != 2 {
+	if err != nil || r.Task.Status != task.Complete || r.Task.Checks != 3 || reviews != 3 || len(r.Task.Revisions) != 2 {
 		t.Fatalf("验收错误：%+v %v", r, err)
 	}
 	b, err := a.Snapshot()
@@ -125,14 +125,14 @@ func TestIndependentReviewWithoutMandatoryChecklist(t *testing.T) {
 func TestSocialTurnLeavesTaskUnchanged(t *testing.T) {
 	reviews := 0
 	c := newFakeClient(func(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
-		text := "你好！"
+		m := submit("你好！")
 		if strings.HasPrefix(req.Messages[0].Content, reviewPrompt) {
 			reviews++
-			text = `{"status":"complete","reason":"已回应问候"}`
+			m = llm.Message{Content: `{"status":"complete","reason":"已回应问候"}`}
 		}
-		return &llm.ChatResponse{Message: llm.Message{Content: text}}, nil
+		return &llm.ChatResponse{Message: m}, nil
 	})
-	a := New(c, nil, nil, Options{Task: &TaskOptions{Independent: true, Verify: func(context.Context) task.Check { return task.Check{Status: task.Complete} }}})
+	a := New(c, nil, nil, Options{Task: &TaskOptions{}})
 	if r, e := a.Run(context.Background(), "你好！"); e != nil || r.FinalText == "" || a.state.Status != task.Complete || reviews != 1 {
 		t.Fatal(r, e)
 	}
@@ -142,5 +142,31 @@ func TestSocialTurnLeavesTaskUnchanged(t *testing.T) {
 	}
 	if reviews != 2 || len(c.Requests()) != 4 || isSocialTurn("你好，请写报告") {
 		t.Fatal("不应吞掉实际请求")
+	}
+}
+
+func TestIndependentReviewSeesLargeCandidateInFull(t *testing.T) {
+	const midMarker = "候选答复中间关键交付内容_MUST_BE_VISIBLE"
+	largeCandidate := "开头说明\n" + strings.Repeat("正文行。", 5000) + midMarker + strings.Repeat("后续行。", 5000) + "\n结尾说明"
+	if len(largeCandidate) <= 32*1024 {
+		t.Fatalf("candidate should exceed 32 KiB, got %d", len(largeCandidate))
+	}
+	var reviewerSawMarker bool
+	c := newFakeClient(func(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		if strings.HasPrefix(req.Messages[0].Content, reviewPrompt) {
+			if strings.Contains(req.Messages[1].Content, midMarker) && !strings.Contains(req.Messages[1].Content, "超长用户原话已归档") {
+				reviewerSawMarker = true
+			}
+			return &llm.ChatResponse{Message: llm.Message{Content: `{"status":"complete","reason":"已完整核对候选答复"}`}}, nil
+		}
+		return &llm.ChatResponse{Message: submit(largeCandidate)}, nil
+	})
+	a := New(c, nil, nil, Options{Task: &TaskOptions{}})
+	res, err := a.Run(context.Background(), "生成完整报告")
+	if err != nil || res.FinalText != largeCandidate {
+		t.Fatalf("res=%v err=%v", res, err)
+	}
+	if !reviewerSawMarker {
+		t.Fatal("独立审查者未能看到超过 32 KiB 的候选答复中间正文")
 	}
 }

@@ -17,11 +17,14 @@ type record struct {
 }
 
 type view struct {
-	Refs []int `json:"refs"`
-	Pins []int `json:"pins,omitempty"`
+	Refs   []int `json:"refs"`
+	Pins   []int `json:"pins,omitempty"`
+	Folded []int `json:"folded,omitempty"`
 }
 
-func (v view) clone() view { return view{slices.Clone(v.Refs), slices.Clone(v.Pins)} }
+func (v view) clone() view {
+	return view{slices.Clone(v.Refs), slices.Clone(v.Pins), slices.Clone(v.Folded)}
+}
 
 type Manager struct {
 	records             []record
@@ -29,6 +32,7 @@ type Manager struct {
 	versions            []view // 编辑前的视图；仅保存引用，不复制正文。
 	pending             []Mutation
 	threshold, overhead int // 来自当前 Agent 的系统提示和工具定义，不写入快照。
+	tokenScale          float64
 }
 
 type Mutation struct {
@@ -102,10 +106,17 @@ func (m *Manager) FinishPending() {
 }
 
 func (m *Manager) messages(ids []int) []*llm.Message {
+	return m.projectMessages(ids, true)
+}
+
+// projectMessages 在 applyFold 为 false 时忽略一级微压缩折叠（仍对 >32KB 超大结果做首尾保护），
+// 让二级摘要模型能看到被临时折叠的完整 <=32KB 工具回执。
+func (m *Manager) projectMessages(ids []int, applyFold bool) []*llm.Message {
 	var out []*llm.Message
 	for _, id := range ids {
+		folded := applyFold && slices.Contains(m.active.Folded, id)
 		for slot, msg := range m.records[id-1].Messages {
-			out = append(out, visibleResult(id, slot, msg))
+			out = append(out, visibleMessage(id, slot, msg, folded))
 		}
 	}
 	return out
@@ -135,6 +146,7 @@ func (m *Manager) CloneInherited() *Manager {
 	}
 	child.active = m.active.clone()
 	child.active.Refs = without(child.active.Refs, open)
+	child.active.Folded = without(child.active.Folded, open)
 	for _, v := range m.versions {
 		child.versions = append(child.versions, v.clone())
 	}
@@ -147,10 +159,35 @@ func (m *Manager) SetBudget(threshold, overhead int) {
 	m.threshold, m.overhead = threshold, overhead
 }
 
+// SetTokenScale 设置基于真实模型 PromptTokens 校准的系数（<=0 时按 1.0 计算）。
+func (m *Manager) SetTokenScale(scale float64) {
+	m.tokenScale = scale
+}
+
+func (m *Manager) scaleTokens(raw int) int {
+	if raw <= 0 || m.tokenScale <= 0 {
+		return raw
+	}
+	scaled := int(float64(raw)*m.tokenScale + 0.5)
+	if scaled < 1 {
+		return 1
+	}
+	return scaled
+}
+
+// PinnedStats 返回当前工作视图中固定记录的数量与估算 token 占用。
+func (m *Manager) PinnedStats() (count, tokens int) {
+	if len(m.active.Pins) == 0 {
+		return 0, 0
+	}
+	return len(m.active.Pins), m.scaleTokens(EstimateTokens(m.messages(m.active.Pins)))
+}
+
 type Edit struct {
 	Base    string `json:"base"`
 	Include []int  `json:"include"`
 	Exclude []int  `json:"exclude"`
+	Unpin   []int  `json:"unpin"`
 	Summary string `json:"summary"`
 	Restore int    `json:"restore"`
 }
@@ -162,7 +199,7 @@ func (m *Manager) edit(e Edit, action string) (Mutation, error) {
 	open := m.open()
 	switch {
 	case e.Restore != 0:
-		if e.Restore < 1 || e.Restore > len(m.versions) || e.Base != "" || len(e.Include)+len(e.Exclude) > 0 || e.Summary != "" {
+		if e.Restore < 1 || e.Restore > len(m.versions) || e.Base != "" || len(e.Include)+len(e.Exclude)+len(e.Unpin) > 0 || e.Summary != "" {
 			return Mutation{}, fmt.Errorf("restore 必须单独指定已有版本")
 		}
 		v = m.versions[e.Restore-1].clone()
@@ -172,15 +209,18 @@ func (m *Manager) edit(e Edit, action string) (Mutation, error) {
 	default:
 		return Mutation{}, fmt.Errorf("未知的 base: %s", e.Base)
 	}
-	show, pin := map[int]bool{}, map[int]bool{}
+	show, pin, folded := map[int]bool{}, map[int]bool{}, map[int]bool{}
 	for _, id := range v.Refs {
 		show[id] = true
 	}
 	for _, id := range v.Pins {
 		pin[id] = true
 	}
+	for _, id := range v.Folded {
+		folded[id] = true
+	}
 	seen := map[int]bool{}
-	for _, ids := range [][]int{e.Include, e.Exclude} {
+	for _, ids := range [][]int{e.Include, e.Exclude, e.Unpin} {
 		for _, id := range ids {
 			if id <= 0 || id > len(m.records) || id == open || seen[id] {
 				return Mutation{}, fmt.Errorf("引用 r%d 无效、重复或尚未闭合", id)
@@ -191,6 +231,7 @@ func (m *Manager) edit(e Edit, action string) (Mutation, error) {
 	for _, id := range e.Include {
 		show[id] = true
 		pin[id] = true
+		delete(folded, id)
 	}
 	current := map[int]bool{}
 	if len(e.Exclude) > 0 {
@@ -206,6 +247,13 @@ func (m *Manager) edit(e Edit, action string) (Mutation, error) {
 			return Mutation{}, fmt.Errorf("r%d 已不在工作视图中；请用 context_inspect 核对目标", id)
 		}
 		delete(show, id)
+		delete(pin, id)
+		delete(folded, id)
+	}
+	for _, id := range e.Unpin {
+		if !pin[id] {
+			return Mutation{}, fmt.Errorf("r%d 当前未被固定；请用 context_inspect 核对目标", id)
+		}
 		delete(pin, id)
 	}
 	next := view{}
@@ -237,9 +285,12 @@ func (m *Manager) edit(e Edit, action string) (Mutation, error) {
 		if pin[id] {
 			next.Pins = append(next.Pins, id)
 		}
+		if folded[id] && (show[id] || r.Messages[0].Role == llm.RoleUser) {
+			next.Folded = append(next.Folded, id)
+		}
 	}
 	summary := strings.TrimSpace(e.Summary)
-	if summary == "" && slices.Equal(next.Refs, without(m.active.Refs, open)) && slices.Equal(next.Pins, m.active.Pins) {
+	if summary == "" && slices.Equal(next.Refs, without(m.active.Refs, open)) && slices.Equal(next.Pins, m.active.Pins) && slices.Equal(next.Folded, m.active.Folded) {
 		return Mutation{}, fmt.Errorf("视图没有变化")
 	}
 	before := m.messages(m.active.Refs)
@@ -250,9 +301,11 @@ func (m *Manager) edit(e Edit, action string) (Mutation, error) {
 		id := m.add(record{Messages: []*llm.Message{{Role: llm.RoleAssistant, Content: "[工作摘要]\n" + summary}}, Sources: removed})
 		pos := len(next.Refs)
 		if action == "auto_compact" && len(removed) > 0 {
+			// 将摘要插入最后一条被移除记录原来的位置，避免跨用户纠正压缩时出现时序倒流。
+			lastRemoved := removed[len(removed)-1]
 			pos = 0
 			for _, ref := range m.active.Refs {
-				if ref == removed[0] {
+				if ref == lastRemoved {
 					break
 				}
 				if show[ref] {
@@ -276,35 +329,202 @@ func without(ids []int, id int) []int {
 	return slices.DeleteFunc(slices.Clone(ids), func(n int) bool { return n == id })
 }
 
-func (m *Manager) AutoCompact(ctx context.Context, keep int, summarize func(context.Context, []*llm.Message) (string, error)) (Mutation, bool, error) {
+const (
+	SkipNone              = ""
+	SkipNoCandidates      = "no_candidates"
+	SkipPinnedBlocking    = "pinned_blocking"
+	SkipTooSmall          = "too_small"
+	SkipSummaryNotShorter = "summary_not_shorter"
+)
+
+// CompactOptions 控制二级 LLM 自动压缩的保留窗口与防抖门槛。
+type CompactOptions struct {
+	KeepRecent         int
+	MinCandidateTokens int
+}
+
+// CompactInput 打包传给摘要模型的只读背景与按 rN 编号的待压缩记录。
+type CompactInput struct {
+	ContextBrief string
+	Transcript   string
+	Messages     []*llm.Message
+	Refs         []int
+}
+
+// CompactOutcome 描述一次二级自动压缩的结果或未触发替换的精确原因。
+type CompactOutcome struct {
+	Mutation        Mutation
+	Changed         bool
+	Skip            string
+	CandidateTokens int
+}
+
+// MicroCompact 是一级零模型调用压缩：把保留窗口之前未固定的较大工具回执（>2KB）在视图层折叠为首尾预览；
+// 当 allowFoldUser 为 true（即当前 Agent 具备 context_read 回读能力）时，也折叠保留窗口之前的超长用户消息（>32KB）。
+// 原文不受影响，可通过 context_read 读取或通过 restore / include 还原。
+func (m *Manager) MicroCompact(keep int, allowFoldUser bool) (Mutation, bool) {
+	cut := m.compactCut(keep)
+	var toFold []int
+	for _, id := range m.active.Refs[:cut] {
+		r := m.records[id-1]
+		if slices.Contains(m.active.Pins, id) || slices.Contains(m.active.Folded, id) || id == m.open() {
+			continue
+		}
+		if r.Messages[0].Role == llm.RoleUser {
+			if !allowFoldUser || len(r.Messages[0].Content) <= inlineResultBytes {
+				continue
+			}
+			origTokens := EstimateTokens(m.messages([]int{id}))
+			foldedMsg := visibleMessage(id, 0, r.Messages[0], true)
+			if EstimateTokens([]*llm.Message{foldedMsg}) < origTokens {
+				toFold = append(toFold, id)
+			}
+			continue
+		}
+		origTokens := EstimateTokens(m.messages([]int{id}))
+		var foldedMsgs []*llm.Message
+		canFold := false
+		for slot, msg := range r.Messages {
+			if msg.Role == llm.RoleTool && len(msg.Content) > microCompactMinBytes && len(msg.Content) <= inlineResultBytes {
+				canFold = true
+			}
+			foldedMsgs = append(foldedMsgs, visibleMessage(id, slot, msg, true))
+		}
+		if canFold && EstimateTokens(foldedMsgs) < origTokens {
+			toFold = append(toFold, id)
+		}
+	}
+	if len(toFold) == 0 {
+		return Mutation{}, false
+	}
+	before := m.messages(m.active.Refs)
+	open := m.open()
+	previous := m.active.clone()
+	previous.Refs = without(previous.Refs, open)
+	previous.Folded = without(previous.Folded, open)
+	m.versions = append(m.versions, previous)
+	folded := map[int]bool{}
+	for _, id := range m.active.Folded {
+		folded[id] = true
+	}
+	for _, id := range toFold {
+		folded[id] = true
+	}
+	nextFolded := make([]int, 0, len(folded))
+	for i := range m.records {
+		if folded[i+1] {
+			nextFolded = append(nextFolded, i+1)
+		}
+	}
+	m.active.Folded = nextFolded
+	after := m.messages(m.active.Refs)
+	mut := Mutation{"micro_compact", len(m.versions), len(before), len(after), EstimateTokens(before), EstimateTokens(after)}
+	m.pending = append(m.pending, mut)
+	return mut, true
+}
+
+func (m *Manager) compactCut(keep int) int {
 	cut := len(m.active.Refs)
 	for keep > 0 && cut > 0 {
 		cut--
 		keep -= len(m.records[m.active.Refs[cut]-1].Messages)
 	}
+	return cut
+}
+
+func (m *Manager) AutoCompact(ctx context.Context, keep int, summarize func(context.Context, []*llm.Message) (string, error)) (Mutation, bool, error) {
+	out, err := m.AutoCompactWith(ctx, CompactOptions{KeepRecent: keep}, func(ctx context.Context, in CompactInput) (string, error) {
+		return summarize(ctx, in.Messages)
+	})
+	return out.Mutation, out.Changed, err
+}
+
+// AutoCompactWith 执行二级自动压缩，向摘要模型提供用户目标/纠正/固定记录背景及 rN 编号，并返回精确的跳过原因。
+func (m *Manager) AutoCompactWith(ctx context.Context, opts CompactOptions, summarize func(context.Context, CompactInput) (string, error)) (CompactOutcome, error) {
+	cut := m.compactCut(opts.KeepRecent)
 	var ids []int
+	pinnedBeforeCut := 0
 	for _, id := range m.active.Refs[:cut] {
 		r := m.records[id-1]
-		if r.Messages[0].Role != llm.RoleUser && !slices.Contains(m.active.Pins, id) && id != m.open() {
-			ids = append(ids, id)
+		if r.Messages[0].Role == llm.RoleUser || id == m.open() {
+			continue
 		}
+		if slices.Contains(m.active.Pins, id) {
+			pinnedBeforeCut++
+			continue
+		}
+		ids = append(ids, id)
 	}
 	if len(ids) == 0 {
-		return Mutation{}, false, nil
+		if pinnedBeforeCut > 0 {
+			return CompactOutcome{Skip: SkipPinnedBlocking}, nil
+		}
+		return CompactOutcome{Skip: SkipNoCandidates}, nil
 	}
 	msgs := m.messages(ids)
-	text, err := summarize(ctx, llm.CloneMessages(msgs))
+	rawCandTokens := EstimateTokens(msgs)
+	scaledCandTokens := m.scaleTokens(rawCandTokens)
+	if opts.MinCandidateTokens > 0 && scaledCandTokens < opts.MinCandidateTokens {
+		return CompactOutcome{Skip: SkipTooSmall, CandidateTokens: scaledCandTokens}, nil
+	}
+	summaryMsgs := m.projectMessages(ids, false)
+	in := CompactInput{
+		ContextBrief: m.compactContextBrief(),
+		Transcript:   m.formatNumberedTranscript(ids),
+		Messages:     llm.CloneMessages(summaryMsgs),
+		Refs:         slices.Clone(ids),
+	}
+	text, err := summarize(ctx, in)
 	if err != nil {
-		return Mutation{}, false, err
+		return CompactOutcome{CandidateTokens: scaledCandTokens}, err
 	}
 	if strings.TrimSpace(text) == "" {
-		return Mutation{}, false, fmt.Errorf("摘要为空")
+		return CompactOutcome{CandidateTokens: scaledCandTokens}, fmt.Errorf("摘要为空")
 	}
-	if EstimateTextTokens("[工作摘要]\n"+text)+4 >= EstimateTokens(msgs) {
-		return Mutation{}, false, nil
+	if EstimateTextTokens("[工作摘要]\n"+text)+4 >= rawCandTokens {
+		return CompactOutcome{Skip: SkipSummaryNotShorter, CandidateTokens: scaledCandTokens}, nil
 	}
 	mut, err := m.edit(Edit{Exclude: ids, Summary: text}, "auto_compact")
-	return mut, err == nil, err
+	if err != nil {
+		return CompactOutcome{CandidateTokens: scaledCandTokens}, err
+	}
+	return CompactOutcome{Mutation: mut, Changed: true, CandidateTokens: scaledCandTokens}, nil
+}
+
+func (m *Manager) compactContextBrief() string {
+	var b strings.Builder
+	var users, pins []int
+	for _, id := range m.active.Refs {
+		if m.records[id-1].Messages[0].Role == llm.RoleUser {
+			users = append(users, id)
+		}
+	}
+	for _, id := range m.active.Pins {
+		pins = append(pins, id)
+	}
+	if len(users) > 0 {
+		b.WriteString("[用户目标与后续纠正（原文自动保留，仅作取舍依据，勿重复复述）]\n")
+		for _, id := range users {
+			msg := visibleMessage(id, 0, m.records[id-1].Messages[0], false)
+			fmt.Fprintf(&b, "- r%d: %s\n", id, short(msg.Content, 300))
+		}
+	}
+	if len(pins) > 0 {
+		b.WriteString("[已固定保留的证据（原文保留，仅作衔接参考）]\n")
+		for _, id := range pins {
+			fmt.Fprintf(&b, "- %s\n", m.label(id))
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func (m *Manager) formatNumberedTranscript(ids []int) string {
+	var b strings.Builder
+	for _, id := range ids {
+		fmt.Fprintf(&b, "=== r%d ===\n", id)
+		b.WriteString(FormatTranscript(m.projectMessages([]int{id}, false)))
+	}
+	return b.String()
 }
 
 func FormatTranscript(msgs []*llm.Message) string {

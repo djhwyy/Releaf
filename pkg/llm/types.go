@@ -48,6 +48,7 @@ type ToolSpec struct {
 // Usage 记录一次模型调用的 token 消耗（部分流式实现可能为空）。
 type Usage struct {
 	PromptTokens     int `json:"prompt_tokens,omitempty"`
+	CachedTokens     int `json:"cached_tokens,omitempty"`
 	CompletionTokens int `json:"completion_tokens,omitempty"`
 	TotalTokens      int `json:"total_tokens,omitempty"`
 }

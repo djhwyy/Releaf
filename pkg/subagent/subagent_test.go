@@ -252,11 +252,11 @@ func TestDelegateTaskDirectAndToolScope(t *testing.T) {
 		t.Fatalf("子 Agent 系统提示词缺少工作目录:\n%s", sys)
 	}
 	users := userMessages(req)
-	if len(users) == 0 || !strings.Contains(users[len(users)-1], "[主 Agent 下发的子任务]") || !strings.Contains(users[len(users)-1], "调研 X") {
+	if len(users) < 2 || !strings.Contains(users[len(users)-2], "[主 Agent 下发的子任务]") || !strings.Contains(users[len(users)-2], "调研 X") {
 		t.Fatalf("子 Agent 任务输入不符: %v", users)
 	}
-	if !strings.Contains(users[len(users)-1], "独立空上下文") {
-		t.Fatalf("inherit_context=false 未体现独立上下文: %v", users[len(users)-1])
+	if !strings.Contains(users[len(users)-2], "独立空上下文") {
+		t.Fatalf("inherit_context=false 未体现独立上下文: %v", users[len(users)-2])
 	}
 
 	// 工具范围：与主 Agent 相同（去掉 delegate_task），并绑定子 Agent 自己的上下文工具
@@ -490,7 +490,7 @@ func TestDelegateFromParentAgentLoop(t *testing.T) {
 		// 父 Agent：第一轮调用 delegate_task，收到结果后收尾
 		for _, m := range req.Messages {
 			if m.Role == llm.RoleTool && strings.Contains(m.Content, "[子 Agent 结果]") {
-				return textResponse("主 Agent 完成"), nil
+				return &llm.ChatResponse{Message: llm.Message{ToolCalls: []llm.ToolCall{{Function: llm.FunctionCall{Name: "finish", Arguments: `{"answer":"主 Agent 完成"}`}}}}}, nil
 			}
 		}
 		return &llm.ChatResponse{

@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,42 @@ import (
 	"testing"
 	"time"
 )
+
+func TestAttemptTimeoutAndIncompleteStream(t *testing.T) {
+	for _, mode := range []string{"stall", "eof", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "text/event-stream")
+				if requests.Add(1) == 1 {
+					fmt.Fprintln(w, `data: {"type":"response.output_item.added","item":{"type":"function_call","id":"bad","name":"finish","arguments":"{}"}}`)
+					w.(http.Flusher).Flush()
+					if mode == "cancel" {
+						cancel()
+					}
+					if mode != "eof" {
+						<-r.Context().Done()
+					}
+					return
+				}
+				fmt.Fprintln(w, `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}}`)
+			}))
+			defer srv.Close()
+			c := NewOpenAIClient(OpenAIConfig{BaseURL: srv.URL, WireAPI: WireAPIResponses, RequestTimeout: 250 * time.Millisecond, MaxRetries: 1, RetryBackoff: time.Millisecond})
+			r, err := c.StreamChat(ctx, &ChatRequest{Messages: []Message{{Role: RoleUser, Content: "test"}}}, nil)
+			if mode == "cancel" {
+				if !errors.Is(err, context.Canceled) || requests.Load() != 1 || r != nil {
+					t.Fatal(requests.Load(), r, err)
+				}
+			} else if err != nil || requests.Load() != 2 || r.Message.Content != "ok" || len(r.Message.ToolCalls) > 0 {
+				t.Fatal(requests.Load(), r, err)
+			}
+		})
+	}
+}
 
 func TestChatToolCallParsingAndWireFormat(t *testing.T) {
 	var gotBody map[string]any
@@ -257,5 +294,42 @@ func TestNoRetryOnBadRequest(t *testing.T) {
 	}
 	if atomic.LoadInt32(&calls) != 1 {
 		t.Fatalf("400 不应重试, calls = %d", calls)
+	}
+}
+
+func TestOpenAICachedTokensParsing(t *testing.T) {
+	// 1. 非流式：标准 prompt_tokens_details.cached_tokens
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{
+			"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+			"usage":{"prompt_tokens":1000,"completion_tokens":50,"total_tokens":1050,"prompt_tokens_details":{"cached_tokens":800}}
+		}`)
+	}))
+	defer srv.Close()
+	client := NewOpenAIClient(OpenAIConfig{BaseURL: srv.URL, Model: "m"})
+	resp, err := client.Chat(context.Background(), &ChatRequest{Messages: []Message{{Role: RoleUser, Content: "hi"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Usage.PromptTokens != 1000 || resp.Usage.CachedTokens != 800 || resp.Usage.CompletionTokens != 50 || resp.Usage.TotalTokens != 1050 {
+		t.Fatalf("unexpected usage: %+v", resp.Usage)
+	}
+
+	// 2. 流式：兼容 prompt_cache_hit_tokens
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":10,\"total_tokens\":510,\"prompt_cache_hit_tokens\":400}}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv2.Close()
+	client2 := NewOpenAIClient(OpenAIConfig{BaseURL: srv2.URL, Model: "m"})
+	resp2, err := client2.StreamChat(context.Background(), &ChatRequest{Messages: []Message{{Role: RoleUser, Content: "hi"}}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp2.Usage.PromptTokens != 500 || resp2.Usage.CachedTokens != 400 || resp2.Usage.TotalTokens != 510 {
+		t.Fatalf("unexpected stream usage: %+v", resp2.Usage)
 	}
 }

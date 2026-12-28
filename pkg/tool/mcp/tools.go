@@ -58,6 +58,14 @@ func RegisterToolsWithOptions(ctx context.Context, reg *tool.Registry, client *C
 	if err != nil {
 		return fmt.Errorf("获取 MCP server %s 的工具列表失败: %w", serverName, err)
 	}
+	return RegisterToolInfos(reg, client, serverName, infos, opts)
+}
+
+// RegisterToolInfos 把预先获取到的 MCP 工具列表按顺序注册进 registry，便于多服务并发启动后确定性注册。
+func RegisterToolInfos(reg *tool.Registry, client *Client, serverName string, infos []ToolInfo, opts RegisterOptions) error {
+	if opts.ToolTimeout <= 0 {
+		opts.ToolTimeout = 2 * time.Minute
+	}
 	prefix := ToolPrefix(serverName)
 	plans := make(map[string]*hiddenPlan, len(opts.HiddenParams))
 	for _, info := range infos {
@@ -103,11 +111,8 @@ func RegisterToolsWithOptions(ctx context.Context, reg *tool.Registry, client *C
 				}
 				args = executionArgs
 			}
-			if opts.ToolTimeout > 0 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, opts.ToolTimeout)
-				defer cancel()
-			}
+			ctx, cancel := context.WithTimeout(ctx, opts.ToolTimeout)
+			defer cancel()
 			res, err := client.CallTool(ctx, info.Name, args)
 			if err != nil {
 				return tool.Result{}, err

@@ -7,11 +7,11 @@ import (
 )
 
 type editArgs struct {
-	Base             string
-	Include, Exclude []recordRef
-	Summary          string
-	Restore          versionRef
-	Preview          bool
+	Base                    string
+	Include, Exclude, Unpin []recordRef
+	Summary                 string
+	Restore                 versionRef
+	Preview                 bool
 }
 
 func ids(refs []recordRef) []int {
@@ -23,7 +23,7 @@ func ids(refs []recordRef) []int {
 }
 
 func (m *Manager) editTool(a editArgs) (string, error) {
-	e := Edit{Base: a.Base, Include: ids(a.Include), Exclude: ids(a.Exclude), Summary: a.Summary, Restore: int(a.Restore)}
+	e := Edit{Base: a.Base, Include: ids(a.Include), Exclude: ids(a.Exclude), Unpin: ids(a.Unpin), Summary: a.Summary, Restore: int(a.Restore)}
 	next := m
 	if a.Preview {
 		// Edit 只追加不可变记录/版本、替换整个视图。截断容量，避免追加写入共享底层数组。
@@ -82,6 +82,9 @@ func (m *Manager) editTool(a editArgs) (string, error) {
 	}
 	writeList("移出", removed)
 	writeList("保留", kept)
+	if len(e.Unpin) > 0 {
+		writeList("取消固定", e.Unpin)
+	}
 	if len(next.records) > oldCount {
 		if a.Preview {
 			fmt.Fprintf(&b, "拟新增助手摘要：%s\n", short(a.Summary, 64))

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -305,5 +306,28 @@ func TestLoadAllMCPServersMergesLegacyJSON(t *testing.T) {
 	}
 	if _, err := loadAllMCPServers(dup); err == nil || !strings.Contains(err.Error(), "重复") {
 		t.Fatalf("expected duplicate error, got %v", err)
+	}
+}
+
+func TestStartMCPServersConcurrentlyPreservesOrder(t *testing.T) {
+	entries := []mcpServerEntry{
+		{config: mcp.ServerConfig{Name: "srv-a", Command: "sh", Args: []string{"-c", "sleep 0.25; exit 1"}}, startupTimeout: 2 * time.Second},
+		{config: mcp.ServerConfig{Name: "srv-b", Command: "sh", Args: []string{"-c", "sleep 0.25; exit 1"}}, startupTimeout: 2 * time.Second},
+		{config: mcp.ServerConfig{Name: "srv-c", Command: "sh", Args: []string{"-c", "sleep 0.25; exit 1"}}, startupTimeout: 2 * time.Second},
+	}
+	start := time.Now()
+	results := startMCPServers(context.Background(), entries, t.TempDir())
+	elapsed := time.Since(start)
+	if len(results) != 3 {
+		t.Fatalf("results len = %d", len(results))
+	}
+	for i, want := range []string{"srv-a", "srv-b", "srv-c"} {
+		if results[i].entry.config.Name != want || results[i].startErr == nil {
+			t.Fatalf("results[%d] = %+v, want %s with error", i, results[i], want)
+		}
+	}
+	// 3 个各休眠 250ms 的服务若串行需 >=750ms，并发应在 ~250ms 完成（留宽松阈值防 CI 抖动）
+	if elapsed >= 650*time.Millisecond {
+		t.Fatalf("MCP 服务未并发启动，耗时 %v", elapsed)
 	}
 }

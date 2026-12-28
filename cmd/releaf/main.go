@@ -13,13 +13,16 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/djhwyy/Releaf/pkg/agent"
 	"github.com/djhwyy/Releaf/pkg/config"
 	"github.com/djhwyy/Releaf/pkg/contextmgr"
+	"github.com/djhwyy/Releaf/pkg/facts"
 	"github.com/djhwyy/Releaf/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/preference"
 	"github.com/djhwyy/Releaf/pkg/session"
 	"github.com/djhwyy/Releaf/pkg/skill"
 	"github.com/djhwyy/Releaf/pkg/subagent"
@@ -56,6 +59,7 @@ type mcpServerEntry struct {
 
 // runtimeConfig 是合并配置文件、环境变量与 CLI 参数后的最终运行配置。
 type runtimeConfig struct {
+	memory                *config.MemoryConfig
 	task                  *task.Policy
 	configPath            string
 	baseURL               string
@@ -68,6 +72,7 @@ type runtimeConfig struct {
 	reasoningEffort       string
 	maxRetries            int // 透传给 llm.OpenAIConfig；0 使用客户端默认值，负值关闭重试
 	retryBackoffMs        int
+	requestTimeoutSec     int
 	workdir               string
 	maxTurns              int
 	autoCompactTokens     int
@@ -222,6 +227,7 @@ func resolveRuntimeConfig(flags cliFlags, setFlags map[string]bool) (*runtimeCon
 }
 
 func applyFileConfig(rc *runtimeConfig, fileCfg *config.File) error {
+	rc.memory = fileCfg.Memory
 	if strings.TrimSpace(fileCfg.Model) != "" {
 		rc.model = strings.TrimSpace(fileCfg.Model)
 	}
@@ -274,6 +280,7 @@ func applyFileConfig(rc *runtimeConfig, fileCfg *config.File) error {
 	if provider.RetryBackoffMs != nil {
 		rc.retryBackoffMs = *provider.RetryBackoffMs
 	}
+	rc.requestTimeoutSec = provider.RequestTimeoutSec
 
 	a := fileCfg.Agent
 	rc.task = fileCfg.Task
@@ -355,6 +362,17 @@ func prepareWorkspace(root, id string) (string, error) {
 }
 
 func run(cfg *runtimeConfig, prompt string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	store, err := session.Open(cfg.sessionDir)
+	if err != nil {
+		return err
+	}
+	lease, err := store.TryAcquire(cfg.sessionID)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
 	absWorkdir, err := prepareWorkspace(cfg.workdir, cfg.sessionID)
 	if err != nil {
 		return fmt.Errorf("创建工作目录失败: %w", err)
@@ -379,6 +397,7 @@ func run(cfg *runtimeConfig, prompt string) error {
 		DefaultTemperature: cfg.temperature,
 		ReasoningEffort:    cfg.reasoningEffort,
 		MaxRetries:         cfg.maxRetries,
+		RequestTimeout:     time.Duration(cfg.requestTimeoutSec) * time.Second,
 	}
 	if cfg.retryBackoffMs > 0 {
 		llmCfg.RetryBackoff = time.Duration(cfg.retryBackoffMs) * time.Millisecond
@@ -418,34 +437,54 @@ func run(cfg *runtimeConfig, prompt string) error {
 		return err
 	}
 	var mcpClients []*mcp.Client
+	var prefs *preference.Store
+	memory := resolveMemory(cfg.memory, mcpEntries)
+	if memory.PreferencesFile != "" {
+		prefs = &preference.Store{Path: memory.PreferencesFile, Project: strings.TrimSpace(os.Getenv("RELEAF_MEMORY_PROJECT"))}
+	}
+	var readFacts facts.Search
+	if b := memory.Facts; b != nil && b.Backend == "mem0" {
+		readFacts = facts.Mem0(b.BaseURL, b.UserID, b.APIKeyEnv)
+	}
+	memoryMode := strings.TrimSpace(os.Getenv("RELEAF_MEMORY_MODE"))
+	switch memoryMode {
+	case "", "hybrid", "direct", "recent":
+	default:
+		return fmt.Errorf("未知 RELEAF_MEMORY_MODE %q", memoryMode)
+	}
 	defer func() {
 		for _, c := range mcpClients {
 			_ = c.Close()
 		}
 	}()
-	for _, entry := range mcpEntries {
-		if entry.config.Dir == "" {
-			entry.config.Dir = absWorkdir
+	started := startMCPServers(ctx, mcpEntries, absWorkdir)
+	for _, res := range started {
+		if res.client != nil {
+			mcpClients = append(mcpClients, res.client)
 		}
-		startCtx := context.Background()
-		var cancel context.CancelFunc
-		if entry.startupTimeout > 0 {
-			startCtx, cancel = context.WithTimeout(startCtx, entry.startupTimeout)
-		}
-		c, err := mcp.Start(startCtx, entry.config)
-		if cancel != nil {
-			cancel()
-		}
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[MCP] server %s 连接失败，已跳过：%v\n", entry.config.Name, err)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	for _, res := range started {
+		entry := res.entry
+		if res.startErr != nil {
+			fmt.Fprintf(os.Stderr, "[MCP] server %s 连接失败，已跳过：%v\n", entry.config.Name, res.startErr)
 			continue
 		}
-		mcpClients = append(mcpClients, c)
+		if res.listErr != nil {
+			fmt.Fprintf(os.Stderr, "[MCP] server %s 获取工具列表失败，已跳过：%v\n", entry.config.Name, res.listErr)
+			continue
+		}
 		before := len(reg.Specs())
 		opts := mcp.RegisterOptions{Deferred: entry.deferred, ToolTimeout: entry.toolTimeout, HiddenParams: entry.hiddenParams}
-		if err := mcp.RegisterToolsWithOptions(context.Background(), reg, c, entry.config.Name, opts); err != nil {
-			fmt.Fprintf(os.Stderr, "[MCP] server %s 获取工具列表失败，已跳过：%v\n", entry.config.Name, err)
+		if err := mcp.RegisterToolInfos(reg, res.client, entry.config.Name, res.tools, opts); err != nil {
+			_ = res.client.Close()
+			fmt.Fprintf(os.Stderr, "[MCP] server %s 注册工具失败，已跳过：%v\n", entry.config.Name, err)
 			continue
+		}
+		if b := memory.Facts; b != nil && b.Backend == "official_mcp" && b.Server == entry.config.Name && reg.Has(mcp.ToolPrefix(b.Server)+"open_nodes") {
+			readFacts = facts.Official(res.client, b.Server, b.UserID, entry.toolTimeout)
 		}
 		if entry.deferred {
 			fmt.Fprintf(os.Stderr, "[MCP] 已连接 server %s（工具按需加载）\n", entry.config.Name)
@@ -455,8 +494,12 @@ func run(cfg *runtimeConfig, prompt string) error {
 	}
 
 	// 启用子 Agent 下发能力（delegate_task）：子 Agent 默认共享主 Agent 的工具与 skill 范围
+	if memory.Facts != nil && readFacts == nil {
+		fmt.Fprintln(os.Stderr, "[记忆] 配置的事实查询服务不可用，本地偏好仍按独立配置加载。")
+	}
 	var subagentEventSink func(agent.Event)
 	subMgr, err := subagent.NewManager(subagent.Options{
+		Preferences: prefs, Facts: readFacts,
 		Client:                client,
 		Registry:              reg,
 		SkillPrompt:           skillSet.PromptSection(),
@@ -483,38 +526,24 @@ func run(cfg *runtimeConfig, prompt string) error {
 	fmt.Fprintf(os.Stderr, "[Subagent] 已启用子 Agent 下发：%s\n", strings.Join(subMgr.TypeNames(), ", "))
 
 	// 会话持久化
-	var store *session.Store
-	var saved []byte
-	if cfg.sessionID != "" {
-		store, err = session.Open(cfg.sessionDir)
-		if err != nil {
-			return err
-		}
-		if data, ok, err := store.LoadState(cfg.sessionID); err != nil {
-			return fmt.Errorf("读取会话状态失败: %w", err)
-		} else if ok {
-			saved = data
-		}
+	saved, _, err := store.LoadState(cfg.sessionID)
+	if err != nil {
+		return fmt.Errorf("读取会话状态失败: %w", err)
 	}
 
-	printer := &eventPrinter{streaming: cfg.streaming && cfg.task == nil, out: os.Stdout, errOut: os.Stderr}
+	printer := &eventPrinter{out: os.Stdout, errOut: os.Stderr}
 	onEvent := func(ev agent.Event) {
 		// 子 Agent 的内部事件只写入会话轨迹，不直接混入主 Agent 的终端输出。
 		if ev.AgentID == "" {
 			printer.handle(ev)
 		}
-		if store != nil {
-			if err := store.AppendEvent(cfg.sessionID, ev); err != nil {
-				fmt.Fprintln(os.Stderr, "写入会话事件失败:", err)
-			}
+		if err := store.AppendEvent(cfg.sessionID, ev); err != nil {
+			fmt.Fprintln(os.Stderr, "写入会话事件失败:", err)
 		}
 	}
 	subagentEventSink = onEvent
 	var ag *agent.Agent
 	save := func() error {
-		if store == nil {
-			return nil
-		}
 		data, err := ag.Snapshot()
 		if err != nil {
 			return err
@@ -523,15 +552,12 @@ func run(cfg *runtimeConfig, prompt string) error {
 	}
 	var taskOpts *agent.TaskOptions
 	if cfg.task != nil {
-		taskOpts = &agent.TaskOptions{
-			Independent: cfg.task.Review == "independent",
-			Criteria:    fmt.Sprintf("按本次用户要求验收；额外验收程序：%q", cfg.task.Command),
-			Verify:      func(ctx context.Context) task.Check { return cfg.task.Check(ctx, absWorkdir) },
-			Checkpoint:  save,
-		}
+		taskOpts = &agent.TaskOptions{}
 	}
 	ag = agent.New(client, reg, mgr, agent.Options{
-		JobCheckpoint:         save,
+		Preferences: prefs,
+		MemoryMode:  memoryMode, RetrieveMemory: subMgr.Retrieve, HasFactSource: readFacts != nil,
+		Checkpoint:            save,
 		Task:                  taskOpts,
 		SystemPrompt:          systemPrompt,
 		MaxTurns:              cfg.maxTurns,
@@ -547,8 +573,9 @@ func run(cfg *runtimeConfig, prompt string) error {
 		fmt.Fprintf(os.Stderr, "[会话] 已恢复 %s（当前上下文 %d 条消息）\n", cfg.sessionID, mgr.Stats().Messages)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 
 	// 交互模式
 	if prompt == "" && isTerminal(os.Stdin) {
@@ -727,10 +754,62 @@ func (p *eventPrinter) handle(ev agent.Event) {
 		p.closeLine()
 		usage := "tokens 未知"
 		if ev.Usage != nil && (ev.Usage.TotalTokens > 0 || ev.Usage.PromptTokens > 0 || ev.Usage.CompletionTokens > 0) {
-			usage = fmt.Sprintf("tokens prompt=%d completion=%d total=%d", ev.Usage.PromptTokens, ev.Usage.CompletionTokens, ev.Usage.TotalTokens)
+			if ev.Usage.CachedTokens > 0 {
+				usage = fmt.Sprintf("tokens prompt=%d (cached=%d) completion=%d total=%d", ev.Usage.PromptTokens, ev.Usage.CachedTokens, ev.Usage.CompletionTokens, ev.Usage.TotalTokens)
+			} else {
+				usage = fmt.Sprintf("tokens prompt=%d completion=%d total=%d", ev.Usage.PromptTokens, ev.Usage.CompletionTokens, ev.Usage.TotalTokens)
+			}
 		}
 		fmt.Fprintf(p.out, "[完成] 共 %d 轮，%s\n", ev.Turns, usage)
 	}
+}
+
+type mcpStartResult struct {
+	entry    mcpServerEntry
+	client   *mcp.Client
+	tools    []mcp.ToolInfo
+	startErr error
+	listErr  error
+}
+
+// startMCPServers 并发启动所有配置的 MCP server 并拉取工具清单，返回顺序与 entries 一致以保持工具注册顺序确定。
+func startMCPServers(ctx context.Context, entries []mcpServerEntry, absWorkdir string) []mcpStartResult {
+	results := make([]mcpStartResult, len(entries))
+	if len(entries) == 0 {
+		return results
+	}
+	var wg sync.WaitGroup
+	wg.Add(len(entries))
+	for i, entry := range entries {
+		if entry.config.Dir == "" {
+			entry.config.Dir = absWorkdir
+		}
+		results[i].entry = entry
+		go func(idx int, e mcpServerEntry) {
+			defer wg.Done()
+			timeout := e.startupTimeout
+			if timeout <= 0 {
+				timeout = 15 * time.Second
+			}
+			startCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			c, err := mcp.Start(startCtx, e.config)
+			if err != nil {
+				results[idx].startErr = err
+				return
+			}
+			infos, err := c.ListTools(startCtx)
+			if err != nil {
+				_ = c.Close()
+				results[idx].listErr = err
+				return
+			}
+			results[idx].client = c
+			results[idx].tools = infos
+		}(i, entry)
+	}
+	wg.Wait()
+	return results
 }
 
 func (p *eventPrinter) printContextEvent(ev agent.Event) {

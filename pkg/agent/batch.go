@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/djhwyy/Releaf/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/preference"
 	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
@@ -24,7 +25,7 @@ func mixesContextEdit(calls []llm.ToolCall) bool {
 }
 
 func exclusiveCall(c llm.ToolCall) bool {
-	return c.Function.Name == "context_edit" || c.Function.Name == checklistTool
+	return c.Function.Name == "context_edit" || c.Function.Name == checklistTool || preference.Handles(c.Function.Name)
 }
 
 // Execute independent groups concurrently, committing replies only after all

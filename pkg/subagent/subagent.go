@@ -13,7 +13,9 @@ import (
 
 	"github.com/djhwyy/Releaf/pkg/agent"
 	"github.com/djhwyy/Releaf/pkg/contextmgr"
+	"github.com/djhwyy/Releaf/pkg/facts"
 	"github.com/djhwyy/Releaf/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/preference"
 	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
@@ -22,8 +24,10 @@ const ToolNameDelegateTask = "delegate_task"
 
 // Options 是子 Agent 管理器的配置。
 type Options struct {
-	Client   llm.Client
-	Registry *tool.Registry
+	Preferences *preference.Store
+	Facts       facts.Search
+	Client      llm.Client
+	Registry    *tool.Registry
 	// SkillPrompt 是主 Agent 使用的 skill 目录提示词，会注入到每个子 Agent 的系统提示中，保持 skill 范围一致。
 	SkillPrompt string
 	Workdir     string
@@ -40,6 +44,8 @@ type Options struct {
 
 // Manager 负责创建并运行子 Agent，同时把自己注册为 delegate_task 工具。
 type Manager struct {
+	prefs                 *preference.Store
+	facts                 facts.Search
 	eventMu               sync.Mutex
 	client                llm.Client
 	tools                 *tool.Registry
@@ -66,8 +72,12 @@ func NewManager(opts Options) (*Manager, error) {
 	types := opts.Types
 	if len(types) == 0 {
 		types = DefaultTypes()
+		if opts.Preferences != nil || opts.Facts != nil {
+			types = append(types, memoryType)
+		}
 	}
 	m := &Manager{
+		prefs: opts.Preferences, facts: opts.Facts,
 		client:                opts.Client,
 		tools:                 opts.Registry,
 		skillPrompt:           opts.SkillPrompt,
@@ -196,6 +206,23 @@ func (m *Manager) prepareDelegate(ctx context.Context, raw json.RawMessage) (too
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if typeName == TypeMemoryRetriever {
+		if args.InheritContext || (m.prefs == nil && m.facts == nil) {
+			return nil, fmt.Errorf("memory_retriever 只读且不继承上下文")
+		}
+		original := agent.CurrentUserInput(ctx)
+		plan, e := m.prefs.Select(original + " " + task)
+		if e != nil {
+			return nil, e
+		}
+		return func(ctx context.Context) (tool.Result, error) {
+			es, e := m.Retrieve(ctx, original, task, plan.Candidates)
+			if e != nil {
+				return tool.Result{}, e
+			}
+			return tool.TextResult(preference.CardFor(nil, es)), nil
+		}, nil
+	}
 
 	parentMgr := agent.ContextManagerFromContext(ctx)
 	recovery := typeName == TypeContextRecovery
@@ -242,6 +269,7 @@ func (m *Manager) prepareDelegate(ctx context.Context, raw json.RawMessage) (too
 			m.onEvent(ev)
 		}
 		child := agent.New(m.client, childTools, childCtx, agent.Options{
+			Worker:                true,
 			SystemPrompt:          m.systemPrompt(typ),
 			MaxTurns:              m.maxTurns,
 			AutoCompactTokens:     m.autoCompactTokens,

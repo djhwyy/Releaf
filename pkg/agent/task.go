@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,12 +20,8 @@ type TaskState struct {
 	task.Check
 }
 
-type TaskOptions struct {
-	Independent bool
-	Criteria    string
-	Verify      func(context.Context) task.Check
-	Checkpoint  func() error
-}
+// 非 nil 的 TaskOptions 启用独立审查。
+type TaskOptions struct{}
 
 func (a *Agent) taskEvent(turn int) {
 	s := *a.state
@@ -37,7 +32,11 @@ func (a *Agent) taskEvent(turn int) {
 func (a *Agent) Snapshot() ([]byte, error) {
 	data, err := a.ctxmgr.Snapshot()
 	jobs := a.jobs.snapshot()
-	if err != nil || (a.state == nil && len(jobs) == 0) {
+	var loadedTools []string
+	if a.tools != nil {
+		loadedTools = a.tools.LoadedDeferred()
+	}
+	if err != nil || (a.state == nil && len(jobs) == 0 && len(loadedTools) == 0) {
 		return data, err
 	}
 	var fields map[string]json.RawMessage
@@ -56,12 +55,19 @@ func (a *Agent) Snapshot() ([]byte, error) {
 			return nil, err
 		}
 	}
+	if len(loadedTools) > 0 {
+		fields["loaded_tools"], err = json.Marshal(loadedTools)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return json.Marshal(fields)
 }
 func (a *Agent) Restore(data []byte) error {
 	var extra struct {
-		Task *TaskState  `json:"task_state"`
-		Jobs []jobRecord `json:"jobs"`
+		Task        *TaskState  `json:"task_state"`
+		Jobs        []jobRecord `json:"jobs"`
+		LoadedTools []string    `json:"loaded_tools"`
 	}
 	if err := json.Unmarshal(data, &extra); err != nil {
 		return err
@@ -74,18 +80,18 @@ func (a *Agent) Restore(data []byte) error {
 	}
 	a.state = extra.Task
 	a.jobs.restore(extra.Jobs)
+	if len(extra.LoadedTools) > 0 && a.tools != nil {
+		a.tools.LoadDeferred(extra.LoadedTools)
+	}
 	return nil
 }
 func (a *Agent) checkpoint() error {
-	if t := a.opts.Task; t != nil && t.Checkpoint != nil {
-		return t.Checkpoint()
-	}
-	if a.opts.JobCheckpoint != nil && a.jobs.any() {
-		return a.opts.JobCheckpoint()
+	if a.opts.Checkpoint != nil {
+		return a.opts.Checkpoint()
 	}
 	return nil
 }
-func (a *Agent) taskPrompt(remaining int) string {
+func (a *Agent) taskPrompt(turns, remaining int) string {
 	s := a.state
-	return fmt.Sprintf("[运行时任务状态] 初始目标：%q（后续用户纠正仍有效）\n验收条件：%s\n累计第 %d 轮；本次含当前轮剩余：%d。状态：%s；诊断：%q。", s.Objective, a.opts.Task.Criteria, s.Turns, remaining, s.Status, s.Reason)
+	return fmt.Sprintf("[运行时任务状态] 初始目标：%q（后续用户纠正仍有效）\n累计第 %d 轮；本次含当前轮剩余：%d。状态：%s；诊断：%q。", s.Objective, turns, remaining, s.Status, s.Reason)
 }

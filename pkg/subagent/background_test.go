@@ -34,7 +34,7 @@ func TestBackgroundRecoveryAcrossParentTurns(t *testing.T) {
 	attempt := 0
 	var id string
 	client.respond = func(req *llm.ChatRequest) (*llm.ChatResponse, error) {
-		last := req.Messages[len(req.Messages)-1]
+		last := req.Messages[len(req.Messages)-2]
 		if containsName(toolNames(req), "parent_inspect") {
 			if last.Role == llm.RoleTool {
 				if !strings.Contains(last.Content, "r2") || !strings.Contains(last.Content, "可见") {
@@ -66,7 +66,7 @@ func TestBackgroundRecoveryAcrossParentTurns(t *testing.T) {
 		case 3:
 			return call("finish_b", "{}"), nil
 		case 4:
-			return textResponse("premature"), nil
+			return call("finish", `{"answer":"premature"}`), nil
 		case 5:
 			return call("job_wait", fmt.Sprintf(`{"job_id":%q}`, id)), nil
 		case 6:
@@ -75,7 +75,7 @@ func TestBackgroundRecoveryAcrossParentTurns(t *testing.T) {
 			if !strings.Contains(last.Content, "A done") {
 				return nil, fmt.Errorf("missing A: %s", last.Content)
 			}
-			return textResponse("A+B"), nil
+			return call("finish", `{"answer":"A+B"}`), nil
 		}
 	}
 	a := agent.New(client, reg, parent, agent.Options{})

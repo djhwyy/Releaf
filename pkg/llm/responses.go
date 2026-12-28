@@ -36,9 +36,12 @@ type responsesTool struct {
 }
 
 type responsesUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
-	TotalTokens  int `json:"total_tokens"`
+	InputTokens        int `json:"input_tokens"`
+	OutputTokens       int `json:"output_tokens"`
+	TotalTokens        int `json:"total_tokens"`
+	InputTokensDetails *struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
 }
 
 type responsesError struct {
@@ -328,6 +331,7 @@ func (c *OpenAIClient) streamChatResponses(ctx context.Context, req *ChatRequest
 						}
 					}
 				case "response.completed":
+					done = true
 					if ev.Response != nil {
 						completed = ev.Response
 					}
@@ -340,6 +344,8 @@ func (c *OpenAIClient) streamChatResponses(ctx context.Context, req *ChatRequest
 						}
 					}
 					return nil, fmt.Errorf("模型响应失败")
+				case "response.incomplete":
+					return nil, fmt.Errorf("服务端报告模型响应不完整，未提交本轮输出")
 				case "error":
 					msg := ev.Message
 					if ev.Error != nil && ev.Error.Message != "" {
@@ -370,6 +376,9 @@ func (c *OpenAIClient) streamChatResponses(ctx context.Context, req *ChatRequest
 		}
 	}
 
+	if !done {
+		return nil, fmt.Errorf("模型流未收到结束标记: %w", io.ErrUnexpectedEOF)
+	}
 	if completed != nil {
 		out, err := parseResponsesResponse(completed, nil)
 		if err != nil {
@@ -518,8 +527,13 @@ func parseResponsesResponse(parsed *responsesResponse, raw []byte) (*ChatRespons
 	if parsed.Status == "incomplete" && parsed.IncompleteDetails != nil && parsed.IncompleteDetails.Reason != "" {
 		finish = parsed.IncompleteDetails.Reason
 	}
+	cached := 0
+	if parsed.Usage.InputTokensDetails != nil {
+		cached = parsed.Usage.InputTokensDetails.CachedTokens
+	}
 	usage := Usage{
 		PromptTokens:     parsed.Usage.InputTokens,
+		CachedTokens:     cached,
 		CompletionTokens: parsed.Usage.OutputTokens,
 		TotalTokens:      parsed.Usage.TotalTokens,
 	}

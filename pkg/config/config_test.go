@@ -222,6 +222,8 @@ func TestLoadFileValidationErrors(t *testing.T) {
 		content string
 		wantErr string
 	}{
+		{"已移除任务验收脚本", "[task]\nreview = \"independent\"\ncommand = [\"true\"]\n", "task.command"},
+		{"已移除任务脚本时限", "[task]\nreview = \"independent\"\ntimeout_seconds = 30\n", "task.timeout_seconds"},
 		{
 			name:    "未知顶层配置项",
 			content: "typo = 1\n",

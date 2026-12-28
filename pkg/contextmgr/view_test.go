@@ -238,3 +238,197 @@ func TestModelEditPreviewLabelsAndNamespaces(t *testing.T) {
 		t.Fatal(result)
 	}
 }
+
+func TestInspectStatusFilterMatchSnippetAndUnpin(t *testing.T) {
+	m := New()
+	m.AppendUser("排查订单导出失败")
+	m.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+		{ID: "c1", Function: llm.FunctionCall{Name: "read_file", Arguments: `{"path":"a.go"}`}},
+		{ID: "c2", Function: llm.FunctionCall{Name: "bash", Arguments: `{"command":"go test"}`}},
+	}})
+	if err := m.AppendToolResult("c1", "read_file", "普通文件正文"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.AppendToolResult("c2", "bash", strings.Repeat("前缀日志 ", 10)+"关键报错 MissingPriceField 发生在 CSV 导出"+strings.Repeat(" 后续日志", 10)); err != nil {
+		t.Fatal(err)
+	}
+	assistant(m, strings.Repeat("需要归档的旧分析 ", 30))
+	m.AppendUser("只看 CSV")
+
+	edit(t, m, Edit{Include: []int{2}, Exclude: []int{3}})
+
+	archived, err := m.inspect(inspectArgs{Status: "archived"})
+	if err != nil || !strings.Contains(archived, "r3 ·") || strings.Contains(archived, "r2 ·") {
+		t.Fatalf("archived filter = %q err=%v", archived, err)
+	}
+	pinned, err := m.inspect(inspectArgs{Status: "pinned"})
+	if err != nil || !strings.Contains(pinned, "\nr2 ·") || strings.Contains(pinned, "\nr1 ·") || strings.Contains(pinned, "\nr3 ·") {
+		t.Fatalf("pinned filter = %q err=%v", pinned, err)
+	}
+	if !strings.Contains(pinned, "固定记录=1") {
+		t.Fatalf("inspect header missing pinned stats: %q", pinned)
+	}
+	if _, err := m.inspect(inspectArgs{Status: "unknown"}); err == nil {
+		t.Fatal("invalid status should fail")
+	}
+
+	found, err := m.inspect(inspectArgs{Query: "missingpricefield"})
+	if err != nil || !strings.Contains(found, "命中 result=2 offset=") || !strings.Contains(found, "MissingPriceField") {
+		t.Fatalf("inspect match snippet = %q err=%v", found, err)
+	}
+	var slot, off int
+	_, line, ok := strings.Cut(found, "命中 result=")
+	if !ok {
+		t.Fatalf("missing match line: %q", found)
+	}
+	if _, err := fmt.Sscanf(line, "%d offset=%d", &slot, &off); err != nil || slot != 2 || off <= 0 {
+		t.Fatalf("bad match location: %q err=%v", line, err)
+	}
+	page, err := m.read(readArgs{Ref: 2, Result: &slot, Offset: off, Limit: 20})
+	if err != nil || !strings.Contains(page, "MissingPriceField") {
+		t.Fatalf("read at inspect offset failed: %q err=%v", page, err)
+	}
+
+	if _, err := m.Edit(Edit{Unpin: []int{3}}); err == nil {
+		t.Fatal("unpin non-pinned record should fail")
+	}
+	edit(t, m, Edit{Unpin: []int{2}})
+	if count, _ := m.PinnedStats(); count != 0 {
+		t.Fatalf("expected 0 pins after unpin, got %d", count)
+	}
+	if !strings.Contains(FormatTranscript(m.Messages()), "MissingPriceField") {
+		t.Fatal("unpin should keep record in active working view")
+	}
+	_, compacted, err := m.AutoCompact(context.Background(), 1, func(context.Context, []*llm.Message) (string, error) {
+		return "已归档测试结果", nil
+	})
+	if err != nil || !compacted {
+		t.Fatalf("unpinned record should be compactable: compacted=%v err=%v", compacted, err)
+	}
+}
+
+func TestMicroCompactFoldUnfoldAndSnapshot(t *testing.T) {
+	m := New()
+	m.AppendUser("排查测试失败")
+	bigToolOut := "开头标记A" + strings.Repeat("日志正文数据", 400) + "中间关键ERROR" + strings.Repeat("更多日志内容", 400) + "结尾标记Z"
+	m.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "c1", Function: llm.FunctionCall{Name: "bash"}}}})
+	if err := m.AppendToolResult("c1", "bash", bigToolOut); err != nil {
+		t.Fatal(err)
+	}
+	m.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "c2", Function: llm.FunctionCall{Name: "bash"}}}})
+	if err := m.AppendToolResult("c2", "bash", bigToolOut); err != nil {
+		t.Fatal(err)
+	}
+	m.AppendUser("继续")
+	// 固定 r3，保留最近 1 条 (r4)；只有 r2 应该被微压缩折叠。
+	edit(t, m, Edit{Include: []int{3}})
+
+	mut, ok := m.MicroCompact(1, true)
+	if !ok || mut.Action != "micro_compact" || mut.TokensAfter >= mut.TokensBefore {
+		t.Fatalf("MicroCompact failed: ok=%v mut=%+v", ok, mut)
+	}
+	msgs := m.Messages()
+	if !strings.Contains(msgs[2].Content, "旧工具结果已折叠") || !strings.Contains(msgs[2].Content, "开头标记A") || !strings.Contains(msgs[2].Content, "结尾标记Z") || strings.Contains(msgs[2].Content, "中间关键ERROR") {
+		t.Fatalf("r2 未按首尾预览折叠: %s", msgs[2].Content)
+	}
+	if !strings.Contains(msgs[4].Content, "中间关键ERROR") {
+		t.Fatal("被固定的 r3 不应被折叠")
+	}
+	// 快照往返应保留折叠状态，原文仍可 context_read
+	data, err := m.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := New()
+	if err := restored.Restore(data); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(restored.Messages()[2].Content, "旧工具结果已折叠") {
+		t.Fatal("快照恢复后丢失折叠状态")
+	}
+	slot := 1
+	readBack, err := restored.read(readArgs{Ref: 2, Result: &slot, Offset: 2000, Limit: 1000})
+	if err != nil || !strings.Contains(readBack, "中间关键ERROR") {
+		t.Fatalf("折叠后应仍可读取原文: %q err=%v", readBack, err)
+	}
+	// 显式 include 固定 r2 应自动解除折叠，展示完整正文
+	edit(t, restored, Edit{Include: []int{2}})
+	if !strings.Contains(restored.Messages()[2].Content, "中间关键ERROR") {
+		t.Fatal("include 固定记录后应恢复完整展示")
+	}
+	// restore 回到折叠前版本也能还原
+	edit(t, m, Edit{Restore: mut.Version})
+	if !strings.Contains(m.Messages()[2].Content, "中间关键ERROR") {
+		t.Fatal("restore 应能撤销微压缩")
+	}
+
+	// 一级折叠后再触发二级摘要：摘要模型应看到 <=32KB 工具回执的完整中间原文，而不是折叠预览
+	if _, ok := m.MicroCompact(1, true); !ok {
+		t.Fatal("expected MicroCompact to fold r2 again")
+	}
+	if strings.Contains(m.Messages()[2].Content, "中间关键ERROR") {
+		t.Fatal("工作视图中的 r2 应处于折叠状态")
+	}
+	var gotSummaryIn CompactInput
+	out, err := m.AutoCompactWith(context.Background(), CompactOptions{KeepRecent: 1}, func(_ context.Context, in CompactInput) (string, error) {
+		gotSummaryIn = in
+		return "已确认 r2 中存在中间关键ERROR", nil
+	})
+	if err != nil || !out.Changed {
+		t.Fatalf("折叠后二级摘要失败: out=%+v err=%v", out, err)
+	}
+	if !strings.Contains(gotSummaryIn.Transcript, "中间关键ERROR") || strings.Contains(gotSummaryIn.Transcript, "旧工具结果已折叠") {
+		t.Fatalf("二级摘要转写未展开一级折叠原文: %s", gotSummaryIn.Transcript)
+	}
+	if !strings.Contains(FormatTranscript(gotSummaryIn.Messages), "中间关键ERROR") {
+		t.Fatal("二级摘要 Messages 未展开一级折叠原文")
+	}
+}
+
+func TestAutoCompactWithContextBriefChronologyAndAntiThrashing(t *testing.T) {
+	m := New()
+	m.AppendUser("最初目标：排查订单导出")
+	assistant(m, strings.Repeat("旧探索JSON逻辑 ", 60))
+	m.AppendUser("纠正：只看 CSV 导出，放弃 JSON")
+	assistant(m, strings.Repeat("旧CSV中间日志 ", 60))
+	m.AppendUser("继续核对 CSV")
+
+	// 1. 防抖门槛：待压候选小于 MinCandidateTokens 时不调用 summarize
+	called := false
+	out, err := m.AutoCompactWith(context.Background(), CompactOptions{KeepRecent: 1, MinCandidateTokens: 100000}, func(context.Context, CompactInput) (string, error) {
+		called = true
+		return "不应触发", nil
+	})
+	if err != nil || out.Changed || out.Skip != SkipTooSmall || called {
+		t.Fatalf("防抖未生效: out=%+v err=%v called=%v", out, err, called)
+	}
+
+	// 2. 正常触发：验证只读背景包含用户目标与纠正、待压文本含 === rN ===，且摘要插在 r3（用户纠正）之后、r5 之前
+	var gotIn CompactInput
+	out, err = m.AutoCompactWith(context.Background(), CompactOptions{KeepRecent: 1}, func(_ context.Context, in CompactInput) (string, error) {
+		gotIn = in
+		return "已废弃 JSON（见 r2），CSV 日志见 r4", nil
+	})
+	if err != nil || !out.Changed {
+		t.Fatalf("AutoCompactWith failed: out=%+v err=%v", out, err)
+	}
+	if !strings.Contains(gotIn.ContextBrief, "最初目标：排查订单导出") || !strings.Contains(gotIn.ContextBrief, "只看 CSV 导出") {
+		t.Fatalf("摘要输入缺少用户背景: %s", gotIn.ContextBrief)
+	}
+	if !strings.Contains(gotIn.Transcript, "=== r2 ===") || !strings.Contains(gotIn.Transcript, "=== r4 ===") {
+		t.Fatalf("待压文本缺少 rN 编号: %s", gotIn.Transcript)
+	}
+	msgs := m.Messages()
+	// 期望顺序：r1(user) -> r3(user 纠正) -> r6(摘要) -> r5(user 最新)
+	if len(msgs) != 4 || msgs[0].Role != llm.RoleUser || msgs[1].Content != "纠正：只看 CSV 导出，放弃 JSON" || !strings.Contains(msgs[2].Content, "见 r2") || msgs[3].Content != "继续核对 CSV" {
+		t.Fatalf("摘要插入位置导致时序错误: %+v", msgs)
+	}
+
+	// 3. 再次压缩且全部都在保留窗口或为用户原话 -> 返回 SkipNoCandidates
+	out, err = m.AutoCompactWith(context.Background(), CompactOptions{KeepRecent: 2}, func(context.Context, CompactInput) (string, error) {
+		return "不应触发", nil
+	})
+	if err != nil || out.Changed || out.Skip != SkipNoCandidates {
+		t.Fatalf("无候选记录应返回 SkipNoCandidates: out=%+v err=%v", out, err)
+	}
+}

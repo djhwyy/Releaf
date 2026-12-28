@@ -4,10 +4,13 @@ package session
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/gofrs/flock"
 )
 
 // Store 把会话事件与上下文快照保存到本地目录。
@@ -37,6 +40,23 @@ func ValidateID(id string) error {
 
 func (s *Store) eventPath(id string) string { return filepath.Join(s.dir, id+".jsonl") }
 func (s *Store) statePath(id string) string { return filepath.Join(s.dir, id+".state.json") }
+
+// TryAcquire 持有同一存储目录、同一 ID 的独占锁，直到 Close 或进程退出。
+// 锁文件不删除，以免并发打开旧文件和新文件时出现两把不同的锁。
+func (s *Store) TryAcquire(id string) (io.Closer, error) {
+	if err := ValidateID(id); err != nil {
+		return nil, err
+	}
+	lock := flock.New(filepath.Join(s.dir, id+".lock"), flock.SetPermissions(0o600))
+	ok, err := lock.TryLock()
+	if err != nil {
+		return nil, fmt.Errorf("获取会话 %q 的锁失败：%w", id, err)
+	}
+	if !ok {
+		return nil, fmt.Errorf("会话 %q 正在使用中；请等待原任务退出，或指定其他 -session", id)
+	}
+	return lock, nil
+}
 
 // AppendEvent 追加一条 JSON 事件到会话轨迹文件。
 func (s *Store) AppendEvent(id string, event any) error {

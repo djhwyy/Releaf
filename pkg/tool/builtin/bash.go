@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/djhwyy/Releaf/pkg/tool"
 )
@@ -16,7 +17,7 @@ import (
 const (
 	defaultBashTimeout = 30
 	maxBashTimeout     = 600
-	maxBashOutput      = 32 << 10
+	maxBashOutput      = 512 << 10
 )
 
 type bashArgs struct {
@@ -27,7 +28,7 @@ type bashArgs struct {
 func newBashTool(w *workspace) tool.Tool {
 	spec := tool.Spec{
 		Name:        "bash",
-		Description: fmt.Sprintf("在工作目录下执行 shell 命令（sh -c）。返回 stdout、stderr 与退出码；单次输出上限 %d 字节，默认超时 %d 秒（最大 %d 秒）。", maxBashOutput, defaultBashTimeout, maxBashTimeout),
+		Description: fmt.Sprintf("在工作目录下执行 shell 命令（sh -c）。返回 stdout、stderr 与退出码；单次输出上限 %d 字节（超限时保留首尾并省略中间），默认超时 %d 秒（最大 %d 秒）。", maxBashOutput, defaultBashTimeout, maxBashTimeout),
 		Parameters: tool.ObjectSchema(map[string]any{
 			"command":         tool.StringProp("要执行的 shell 命令"),
 			"timeout_seconds": tool.IntProp(fmt.Sprintf("超时时间（秒），默认 %d，最大 %d", defaultBashTimeout, maxBashTimeout)),
@@ -58,8 +59,8 @@ func newBashTool(w *workspace) tool.Tool {
 		configureShellCancel(cmd)
 		// 即使有脱离进程组的后代继承了输出管道，也只等待有限时间。
 		cmd.WaitDelay = time.Second
-		stdout := &limitedBuffer{limit: maxBashOutput}
-		stderr := &limitedBuffer{limit: maxBashOutput}
+		stdout := newLimitedBuffer(maxBashOutput)
+		stderr := newLimitedBuffer(maxBashOutput)
 		cmd.Stdout = stdout
 		cmd.Stderr = stderr
 
@@ -88,8 +89,8 @@ func newBashTool(w *workspace) tool.Tool {
 		} else if pipeTimeout {
 			b.WriteString("[timeout] shell 已退出，输出管道仍被占用，已停止等待；输出可能不完整\n")
 		}
-		appendSection(&b, "stdout", stdout.String(), stdout.truncated)
-		appendSection(&b, "stderr", stderr.String(), stderr.truncated)
+		appendSection(&b, "stdout", stdout)
+		appendSection(&b, "stderr", stderr)
 		if b.Len() == 0 {
 			fmt.Fprintf(&b, "命令执行完成，无输出\n")
 		}
@@ -100,41 +101,98 @@ func newBashTool(w *workspace) tool.Tool {
 	})
 }
 
-func appendSection(b *strings.Builder, name, content string, truncated bool) {
-	if content == "" && !truncated {
+func appendSection(b *strings.Builder, name string, buf *limitedBuffer) {
+	if buf.total == 0 {
 		return
 	}
 	fmt.Fprintf(b, "[%s]\n", name)
+	content := buf.String(name)
 	b.WriteString(content)
 	if !strings.HasSuffix(content, "\n") {
 		b.WriteString("\n")
 	}
-	if truncated {
-		fmt.Fprintf(b, "（%s 输出过多，已截断到 %d 字节）\n", name, maxBashOutput)
+	if buf.truncated {
+		fmt.Fprintf(b, "（%s 共 %d 字节，已保留首尾共 %d 字节）\n", name, buf.total, buf.limit)
 	}
 }
 
+// limitedBuffer 未超限时完整保存；超限时保留前一半和后一半字节并省略中间，避免丢失尾部报错。
 type limitedBuffer struct {
-	buf       bytes.Buffer
 	limit     int
+	headLimit int
+	tailLimit int
+	head      bytes.Buffer
+	tail      []byte
+	total     int
 	truncated bool
 }
 
-func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if b.buf.Len() >= b.limit {
-		if len(p) > 0 {
-			b.truncated = true
-		}
-		return len(p), nil
+func newLimitedBuffer(limit int) *limitedBuffer {
+	headLimit := limit / 2
+	return &limitedBuffer{
+		limit:     limit,
+		headLimit: headLimit,
+		tailLimit: limit - headLimit,
 	}
-	remain := b.limit - b.buf.Len()
-	if len(p) > remain {
-		b.buf.Write(p[:remain])
-		b.truncated = true
-	} else {
-		b.buf.Write(p)
-	}
-	return len(p), nil
 }
 
-func (b *limitedBuffer) String() string { return b.buf.String() }
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	b.total += n
+	if !b.truncated {
+		if b.head.Len()+n <= b.limit {
+			b.head.Write(p)
+			return n, nil
+		}
+		// 首次超出上限：把已有数据拆成 head + tail 窗口。
+		b.truncated = true
+		combined := append(append([]byte(nil), b.head.Bytes()...), p...)
+		b.head.Reset()
+		b.head.Write(combined[:b.headLimit])
+		tailStart := len(combined) - b.tailLimit
+		if tailStart < b.headLimit {
+			tailStart = b.headLimit
+		}
+		b.tail = append(b.tail[:0], combined[tailStart:]...)
+		return n, nil
+	}
+	if n >= b.tailLimit {
+		b.tail = append(b.tail[:0], p[n-b.tailLimit:]...)
+		return n, nil
+	}
+	overflow := len(b.tail) + n - b.tailLimit
+	if overflow > 0 {
+		b.tail = append(b.tail[overflow:], p...)
+	} else {
+		b.tail = append(b.tail, p...)
+	}
+	return n, nil
+}
+
+func (b *limitedBuffer) String(name string) string {
+	if !b.truncated {
+		return b.head.String()
+	}
+	head := trimTrailingIncompleteUTF8(b.head.Bytes())
+	tail := trimLeadingIncompleteUTF8(b.tail)
+	omitted := b.total - len(head) - len(tail)
+	return fmt.Sprintf("%s\n……（%s 中间省略 %d 字节）……\n%s", string(head), name, omitted, string(tail))
+}
+
+func trimTrailingIncompleteUTF8(p []byte) []byte {
+	for len(p) > 0 {
+		r, size := utf8.DecodeLastRune(p)
+		if r != utf8.RuneError || size != 1 {
+			break
+		}
+		p = p[:len(p)-1]
+	}
+	return p
+}
+
+func trimLeadingIncompleteUTF8(p []byte) []byte {
+	for len(p) > 0 && !utf8.RuneStart(p[0]) {
+		p = p[1:]
+	}
+	return p
+}

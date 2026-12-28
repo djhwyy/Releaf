@@ -67,7 +67,7 @@ func TestEndToEndWithOpenAIClient(t *testing.T) {
 			}`)
 		case 2:
 			// 第二轮：应能看到 read_file 的真实结果
-			last := body.Messages[len(body.Messages)-1]
+			last := body.Messages[len(body.Messages)-2]
 			if last.Role != "tool" || last.ToolCallID != "call_read" || !strings.Contains(last.Content, "hello world") {
 				t.Errorf("unexpected tool result message: %+v", last)
 			}
@@ -90,7 +90,7 @@ func TestEndToEndWithOpenAIClient(t *testing.T) {
 			if !evidence || !note || body.Messages[1].Role != "user" {
 				t.Errorf("重组后缺少原始证据、用户任务或助手摘要：%+v", body.Messages)
 			}
-			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"已按方案B完成"},"finish_reason":"stop"}]}`)
+			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"f","type":"function","function":{"name":"finish","arguments":"{\"answer\":\"已按方案B完成\"}"}}]},"finish_reason":"tool_calls"}]}`)
 		default:
 			t.Errorf("unexpected extra model call #%d", step)
 			w.WriteHeader(http.StatusInternalServerError)

@@ -111,6 +111,11 @@ func echoTool(name string, counter *int32) tool.Tool {
 	})
 }
 
+func submit(text string) llm.Message {
+	b, _ := json.Marshal(map[string]string{"answer": text})
+	return llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{Type: "function", Function: llm.FunctionCall{Name: "finish", Arguments: string(b)}}}}
+}
+
 func TestAgentLoopToolCallThenFinal(t *testing.T) {
 	var calls int
 	client := newFakeClient(func(ctx context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
@@ -131,7 +136,7 @@ func TestAgentLoopToolCallThenFinal(t *testing.T) {
 			}, nil
 		}
 		return &llm.ChatResponse{
-			Message: llm.Message{Role: llm.RoleAssistant, Content: "完成：hi"},
+			Message: submit("完成：hi"),
 			Usage:   llm.Usage{PromptTokens: 20, CompletionTokens: 3, TotalTokens: 23},
 		}, nil
 	})
@@ -168,12 +173,16 @@ func TestAgentLoopToolCallThenFinal(t *testing.T) {
 	if len(reqs) != 2 {
 		t.Fatalf("requests = %d", len(reqs))
 	}
-	if len(reqs[0].Tools) != 1 || reqs[0].Tools[0].Name != "echo" {
+	if len(reqs[0].Tools) != 2 || reqs[0].Tools[0].Name != "echo" || reqs[0].Tools[1].Name != "finish" {
 		t.Fatalf("first request tools = %+v", reqs[0].Tools)
 	}
 	previous := 0
 	for _, req := range reqs {
-		_, line, ok := strings.Cut(req.Messages[0].Content, "\n[工作上下文] ")
+		tail := req.Messages[len(req.Messages)-1]
+		if tail.Role != llm.RoleUser || !strings.HasPrefix(tail.Content, "[运行时上下文]\n") {
+			t.Fatalf("缺少独立尾部运行时上下文: %+v", tail)
+		}
+		_, line, ok := strings.Cut(tail.Content, "[工作上下文] ")
 		var estimate, threshold int
 		_, err := fmt.Sscanf(line, "本轮输入估算约 %d tokens；自动压缩阈值 %d tokens。", &estimate, &threshold)
 		if !ok || err != nil || estimate <= previous || threshold != DefaultAutoCompactTokens {
@@ -181,13 +190,16 @@ func TestAgentLoopToolCallThenFinal(t *testing.T) {
 		}
 		previous = estimate
 	}
+	if reqs[0].Messages[0].Content != reqs[1].Messages[0].Content {
+		t.Fatal("system prompt 应在同一次运行的不同轮次间保持静态不变以命中前缀缓存")
+	}
 	for _, msg := range mgr.Messages() {
-		if strings.Contains(msg.Content, "[工作上下文]") {
+		if strings.Contains(msg.Content, "[工作上下文]") || strings.Contains(msg.Content, "[运行时上下文]") {
 			t.Fatal("瞬时估算不应累积在工作视图中")
 		}
 	}
 	msgs := reqs[1].Messages
-	if len(msgs) != 4 {
+	if len(msgs) != 5 {
 		t.Fatalf("second request messages = %d: %+v", len(msgs), msgs)
 	}
 	if msgs[0].Role != llm.RoleSystem || !strings.HasPrefix(msgs[0].Content, "test system\n") || !strings.Contains(msgs[0].Content, "同一轮发出的工具调用默认并行") {
@@ -204,6 +216,43 @@ func TestAgentLoopToolCallThenFinal(t *testing.T) {
 	}
 	if stats := mgr.Stats(); stats.Messages != 4 || stats.ArchivedToolResults != 1 {
 		t.Fatalf("stats = %+v", stats)
+	}
+}
+
+func TestSessionCheckpointBeforeEachRequestWithoutReview(t *testing.T) {
+	reg := tool.NewRegistry()
+	if err := reg.Register(echoTool("echo", nil)); err != nil {
+		t.Fatal(err)
+	}
+	var a *Agent
+	var saved []byte
+	interrupted := errors.New("second request interrupted")
+	n := 0
+	c := newFakeClient(func(_ context.Context, _ *llm.ChatRequest) (*llm.ChatResponse, error) {
+		n++
+		restored := New(nil, nil, nil, Options{})
+		if err := restored.Restore(saved); err != nil {
+			t.Fatalf("request %d has no valid checkpoint: %v", n, err)
+		}
+		msgs := restored.Context().Messages()
+		if len(msgs) == 0 || msgs[0].Content != "original task" {
+			t.Fatal("missing original user input")
+		}
+		if n == 1 {
+			return &llm.ChatResponse{Message: llm.Message{ToolCalls: []llm.ToolCall{{ID: "step", Type: "function", Function: llm.FunctionCall{Name: "echo", Arguments: `{"text":"ok"}`}}}}}, nil
+		}
+		if len(msgs) != 3 || len(msgs[1].ToolCalls) != 1 || msgs[1].ToolCalls[0].ID != "step" || msgs[2].ToolCallID != "step" || msgs[2].Content != "echo:ok" {
+			t.Fatal("missing completed tool round")
+		}
+		return nil, interrupted
+	})
+	a = New(c, reg, nil, Options{Checkpoint: func() error {
+		var err error
+		saved, err = a.Snapshot()
+		return err
+	}})
+	if _, err := a.Run(context.Background(), "original task"); !errors.Is(err, interrupted) || n != 2 {
+		t.Fatalf("requests=%d err=%v", n, err)
 	}
 }
 
@@ -233,7 +282,7 @@ func TestAgentRejectsMixedEditBeforeToolsAndRegenerates(t *testing.T) {
 				},
 			}}, nil
 		case 2:
-			if len(req.Messages) != 2 || !strings.Contains(req.Messages[0].Content, editBatchRejection) {
+			if len(req.Messages) != 3 || !strings.Contains(req.Messages[2].Content, editBatchRejection) {
 				t.Fatalf("重试应保留原工作视图并说明拒绝原因: %+v", req.Messages)
 			}
 			return &llm.ChatResponse{Message: llm.Message{ToolCalls: []llm.ToolCall{{
@@ -249,10 +298,7 @@ func TestAgentRejectsMixedEditBeforeToolsAndRegenerates(t *testing.T) {
 				}},
 			}}, nil
 		default:
-			return &llm.ChatResponse{Message: llm.Message{
-				Role:    llm.RoleAssistant,
-				Content: "已按新方向B完成",
-			}}, nil
+			return &llm.ChatResponse{Message: submit("已按新方向B完成")}, nil
 		}
 	})
 
@@ -287,7 +333,7 @@ func TestAgentRejectsMixedEditBeforeToolsAndRegenerates(t *testing.T) {
 		t.Fatalf("requests = %d", len(reqs))
 	}
 	pivotMsgs := reqs[2].Messages
-	if len(pivotMsgs) != 5 || pivotMsgs[1].Content != "帮我修复构建" || len(pivotMsgs[2].ToolCalls) != 1 || pivotMsgs[3].ToolCallID != "valid_edit" || pivotMsgs[4].Role != llm.RoleAssistant || !strings.Contains(pivotMsgs[4].Content, "改查构建脚本") {
+	if len(pivotMsgs) != 6 || pivotMsgs[1].Content != "帮我修复构建" || len(pivotMsgs[2].ToolCalls) != 1 || pivotMsgs[3].ToolCallID != "valid_edit" || pivotMsgs[4].Role != llm.RoleAssistant || !strings.Contains(pivotMsgs[4].Content, "改查构建脚本") {
 		t.Fatalf("编辑后消息序列异常: %+v", pivotMsgs)
 	}
 
@@ -319,7 +365,7 @@ func TestAgentAutoCompact(t *testing.T) {
 			return &llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, Content: "自动摘要：旧任务已完成"}}, nil
 		}
 		normalCalls++
-		return &llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, Content: "最终回答"}}, nil
+		return &llm.ChatResponse{Message: submit("最终回答")}, nil
 	})
 
 	mgr := contextmgr.New()
@@ -353,7 +399,7 @@ func TestAgentAutoCompact(t *testing.T) {
 	if normalReq == nil {
 		t.Fatal("没有正常的模型请求")
 	}
-	if len(normalReq.Messages) != 4 {
+	if len(normalReq.Messages) != 5 {
 		t.Fatalf("自动压缩后 messages = %d: %+v", len(normalReq.Messages), normalReq.Messages)
 	}
 	last := normalReq.Messages[2].Content + normalReq.Messages[3].Content
@@ -374,6 +420,264 @@ func TestAgentAutoCompact(t *testing.T) {
 	}
 }
 
+func TestAgentTokenCalibrationAndPinPressure(t *testing.T) {
+	mgr := contextmgr.New()
+	mgr.AppendUser("保留关键证据")
+	mgr.Append(&llm.Message{Role: llm.RoleAssistant, Content: strings.Repeat("被固定的旧大段证据内容。", 40)})
+	if _, err := mgr.Edit(contextmgr.Edit{Include: []int{2}}); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := tool.NewRegistry()
+	_ = reg.Register(echoTool("echo", nil))
+
+	var turn int
+	var estimates []int
+	var sawPinWarning bool
+	client := newFakeClient(func(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		turn++
+		tail := req.Messages[len(req.Messages)-1].Content
+		_, line, ok := strings.Cut(tail, "[工作上下文] ")
+		var est int
+		if ok {
+			_, _ = fmt.Sscanf(line, "本轮输入估算约 %d tokens", &est)
+		}
+		estimates = append(estimates, est)
+		if strings.Contains(tail, "固定记录") && strings.Contains(tail, "unpin") {
+			sawPinWarning = true
+		}
+		if turn == 1 {
+			return &llm.ChatResponse{
+				Usage: llm.Usage{PromptTokens: est * 2, CompletionTokens: 10, TotalTokens: est*2 + 10},
+				Message: llm.Message{
+					Role: llm.RoleAssistant,
+					ToolCalls: []llm.ToolCall{{
+						ID: "c1", Type: "function",
+						Function: llm.FunctionCall{Name: "echo", Arguments: `{"text":"ok"}`},
+					}},
+				},
+			}, nil
+		}
+		return &llm.ChatResponse{Message: submit("done")}, nil
+	})
+
+	ag := New(client, reg, mgr, Options{
+		SystemPrompt:          "sys",
+		AutoCompactTokens:     100,
+		AutoCompactKeepRecent: 1,
+	})
+	if _, err := ag.Run(context.Background(), "继续"); err != nil {
+		t.Fatal(err)
+	}
+	if !sawPinWarning {
+		t.Fatal("自动压缩因固定记录无法释放空间时，应在运行时上下文中提示 unpin/exclude")
+	}
+	if len(estimates) != 2 || estimates[1] < estimates[0]*3/2 {
+		t.Fatalf("第二轮 token 估算未根据真实 PromptTokens 校准: %v", estimates)
+	}
+	reqs := client.Requests()
+	if reqs[0].Messages[0].Content != reqs[1].Messages[0].Content {
+		t.Fatal("两轮的 system prompt 前缀应保持完全一致")
+	}
+}
+
+func TestAgentTwoStageMicroCompactBeforeLLMAndSkipReasons(t *testing.T) {
+	// 1. 一级微压缩足够降到阈值以下时，不应调用 LLM 摘要
+	mgr := contextmgr.New()
+	mgr.AppendUser("分析大日志")
+	big := "头部标志" + strings.Repeat("详细输出日志行。", 500) + "尾部标志"
+	mgr.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "c1", Function: llm.FunctionCall{Name: "bash"}}}})
+	if err := mgr.AppendToolResult("c1", "bash", big); err != nil {
+		t.Fatal(err)
+	}
+	summarizeCalls := 0
+	client := newFakeClient(func(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		if len(req.Messages) > 0 && req.Messages[0].Content == SummarizeSystemPrompt {
+			summarizeCalls++
+			return &llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, Content: "不应被调用"}}, nil
+		}
+		return &llm.ChatResponse{Message: submit("已分析")}, nil
+	})
+	var events []Event
+	reg := tool.NewRegistry()
+	for _, tl := range contextmgr.Tools(mgr) {
+		if err := reg.Register(tl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ag := New(client, reg, mgr, Options{
+		SystemPrompt:          "sys",
+		AutoCompactTokens:     3600,
+		AutoCompactKeepRecent: 1,
+		OnEvent:               func(ev Event) { events = append(events, ev) },
+	})
+	if _, err := ag.Run(context.Background(), "继续"); err != nil {
+		t.Fatal(err)
+	}
+	if summarizeCalls != 0 {
+		t.Fatalf("一级微压缩已降至阈值以下，不应调用摘要模型，实际调用 %d 次", summarizeCalls)
+	}
+	sawMicro := false
+	for _, ev := range events {
+		if ev.Type == EventContextChanged && ev.Action == "micro_compact" {
+			sawMicro = true
+		}
+	}
+	if !sawMicro {
+		t.Fatalf("缺少 micro_compact 事件: %v", events)
+	}
+
+	// 2. 无 Pin 且无较早可压记录时，应给出精确原因而不是空白或误报 Pin
+	mgr2 := contextmgr.New()
+	var tailSeen string
+	client2 := newFakeClient(func(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		tailSeen = req.Messages[len(req.Messages)-1].Content
+		return &llm.ChatResponse{Message: submit("ok")}, nil
+	})
+	ag2 := New(client2, nil, mgr2, Options{
+		SystemPrompt:          "sys",
+		AutoCompactTokens:     10,
+		AutoCompactKeepRecent: 4,
+	})
+	if _, err := ag2.Run(context.Background(), "只有一条用户消息"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(tailSeen, "无可压缩的较早记录") {
+		t.Fatalf("缺少精确的 SkipNoCandidates 诊断: %s", tailSeen)
+	}
+}
+
+func TestAgentAutoCompactMatchesReportedTailTokens(t *testing.T) {
+	// 验证当“前缀+工作视图”未达阈值，但加上尾部任务状态/清单后达到阈值时，
+	// 本轮确实会触发自动压缩，不会出现“显示超阈值却未尝试压缩”的口径不一致。
+	mgr := contextmgr.New()
+	mgr.AppendUser("整理方案")
+	mgr.Append(&llm.Message{Role: llm.RoleAssistant, Content: strings.Repeat("较早的中间分析记录。", 40)})
+
+	summarizeCalls := 0
+	client := newFakeClient(func(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		if len(req.Messages) > 0 && req.Messages[0].Content == SummarizeSystemPrompt {
+			summarizeCalls++
+			return &llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, Content: "简短摘要"}}, nil
+		}
+		if strings.HasPrefix(req.Messages[0].Content, reviewPrompt) {
+			return &llm.ChatResponse{Message: llm.Message{Content: `{"status":"complete","reason":"ok"}`}}, nil
+		}
+		return &llm.ChatResponse{Message: submit("完成")}, nil
+	})
+
+	ag := New(client, nil, mgr, Options{
+		SystemPrompt:          "sys",
+		Task:                  &TaskOptions{},
+		AutoCompactKeepRecent: 1,
+	})
+	// 先给任务挂一份较大的验收清单，让尾部内容显著增加本轮输入 token。
+	items := make([]string, 8)
+	for i := range items {
+		items[i] = fmt.Sprintf("验收条款%d：%s", i+1, strings.Repeat("核对实际交付物内容。", 15))
+	}
+	ag.state = &TaskState{
+		Objective: "整理方案",
+		FirstRef:  1,
+		Revisions: []ChecklistRevision{{Version: 1, Reason: "测试", Items: items}},
+	}
+	ag.state.Status = "active"
+
+	staticSys := ag.staticSystemPrompt(true, true, nil)
+	reqTools := ag.turnSpecs(false, true, true, nil)
+	withoutTail := contextmgr.EstimateTokens(mgr.Messages()) +
+		contextmgr.EstimateTextTokens(staticSys) + 4 + contextmgr.EstimateToolTokens(reqTools) +
+		contextmgr.EstimateTextTokens("[运行时上下文]") + 4
+	// 把阈值卡在“不含尾部清单”之上、“含尾部清单”之下。
+	ag.opts.AutoCompactTokens = withoutTail + 50
+
+	if _, err := ag.Run(context.Background(), "继续"); err != nil {
+		t.Fatal(err)
+	}
+	if summarizeCalls != 1 {
+		t.Fatalf("尾部状态推高总估算超过阈值时应触发自动压缩，summarizeCalls = %d", summarizeCalls)
+	}
+}
+
+func TestAgentPerTurnUsageCachedTokensAndDeferredSnapshot(t *testing.T) {
+	// 1. 验证单轮事件携带 Usage（含 CachedTokens）与非负 DurationMs，且跨轮汇总等于 EventDone.Usage（无重复计数）
+	reg1 := tool.NewRegistry()
+	if err := reg1.RegisterDeferred(echoTool("extra_echo", nil)); err != nil {
+		t.Fatal(err)
+	}
+	turn := 0
+	client := newFakeClient(func(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		turn++
+		switch turn {
+		case 1:
+			return &llm.ChatResponse{
+				Usage: llm.Usage{PromptTokens: 200, CachedTokens: 0, CompletionTokens: 20, TotalTokens: 220},
+				Message: llm.Message{ToolCalls: []llm.ToolCall{{
+					ID: "l1", Type: "function",
+					Function: llm.FunctionCall{Name: tool.MetaLoadExtraTools, Arguments: `{"tools":["extra_echo"]}`},
+				}}},
+			}, nil
+		default:
+			return &llm.ChatResponse{
+				Usage:   llm.Usage{PromptTokens: 260, CachedTokens: 180, CompletionTokens: 15, TotalTokens: 275},
+				Message: submit("ok"),
+			}, nil
+		}
+	})
+	var events []Event
+	ag1 := New(client, reg1, nil, Options{
+		SystemPrompt: "sys",
+		OnEvent:      func(ev Event) { events = append(events, ev) },
+	})
+	res, err := ag1.Run(context.Background(), "加载并使用额外工具")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Usage.PromptTokens != 460 || res.Usage.CachedTokens != 180 || res.Usage.TotalTokens != 495 {
+		t.Fatalf("total usage = %+v", res.Usage)
+	}
+	var sumPrompt, sumCached, usageEvents int
+	for _, ev := range events {
+		if ev.Type == EventDone {
+			if ev.Usage == nil || ev.Usage.CachedTokens != 180 {
+				t.Fatalf("EventDone missing CachedTokens: %+v", ev.Usage)
+			}
+			continue
+		}
+		if ev.Usage != nil {
+			usageEvents++
+			sumPrompt += ev.Usage.PromptTokens
+			sumCached += ev.Usage.CachedTokens
+			if ev.DurationMs < 0 {
+				t.Fatalf("negative DurationMs: %+v", ev)
+			}
+		}
+	}
+	if usageEvents != 2 || sumPrompt != 460 || sumCached != 180 {
+		t.Fatalf("单轮 Usage 统计异常: events=%d prompt=%d cached=%d", usageEvents, sumPrompt, sumCached)
+	}
+
+	// 2. 验证 Snapshot / Restore 持久化已加载的 deferred 工具（跨进程续跑无需重新 load_extra_tools）
+	snap, err := ag1.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg2 := tool.NewRegistry()
+	if err := reg2.RegisterDeferred(echoTool("extra_echo", nil)); err != nil {
+		t.Fatal(err)
+	}
+	ag2 := New(client, reg2, nil, Options{SystemPrompt: "sys"})
+	if err := ag2.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	if got := reg2.LoadedDeferred(); len(got) != 1 || got[0] != "extra_echo" {
+		t.Fatalf("恢复后未还原已加载的 deferred 工具: %v", got)
+	}
+	if r := reg2.Execute(context.Background(), "extra_echo", []byte(`{"text":"hi"}`)); r.IsError || r.Content != "echo:hi" {
+		t.Fatalf("恢复后应可直接调用已加载工具: %+v", r)
+	}
+}
+
 func TestAgentStreamingDeltas(t *testing.T) {
 	client := newFakeClient(func(ctx context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
 		return &llm.ChatResponse{Message: llm.Message{
@@ -386,6 +690,7 @@ func TestAgentStreamingDeltas(t *testing.T) {
 	ag := New(client, tool.NewRegistry(), contextmgr.New(), Options{
 		SystemPrompt: "sys",
 		Streaming:    true,
+		Worker:       true,
 		OnEvent:      func(ev Event) { events = append(events, ev) },
 	})
 	res, err := ag.Run(context.Background(), "hi")

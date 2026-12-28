@@ -166,3 +166,23 @@ func TestBashTool(t *testing.T) {
 		t.Fatalf("bash empty command should fail: %+v", res)
 	}
 }
+
+func TestBashLimitedBufferHeadTail(t *testing.T) {
+	small := newLimitedBuffer(64)
+	_, _ = small.Write([]byte("hello world"))
+	if small.truncated || small.String("stdout") != "hello world" {
+		t.Fatalf("small buffer = truncated:%v content:%q", small.truncated, small.String("stdout"))
+	}
+
+	buf := newLimitedBuffer(32)
+	_, _ = buf.Write([]byte("首部标记😀"))
+	_, _ = buf.Write([]byte(strings.Repeat("中", 40)))
+	_, _ = buf.Write([]byte("尾部报错🙂"))
+	got := buf.String("stdout")
+	if !buf.truncated {
+		t.Fatal("expected truncated buffer")
+	}
+	if !strings.Contains(got, "首部标记") || !strings.Contains(got, "尾部报错🙂") || !strings.Contains(got, "中间省略") {
+		t.Fatalf("unexpected head/tail output: %q", got)
+	}
+}

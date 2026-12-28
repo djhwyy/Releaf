@@ -176,7 +176,7 @@ func TestResponsesClientStreamText(t *testing.T) {
 			"event: response.output_text.delta",
 			`data: {"type":"response.output_text.delta","delta":"好"}`,
 			"event: response.completed",
-			`data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"你好"}]}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}`,
+			`data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"你好"}]}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5,"input_tokens_details":{"cached_tokens":2}}}}`,
 			"data: [DONE]",
 			"",
 		}, "\n")
@@ -197,7 +197,7 @@ func TestResponsesClientStreamText(t *testing.T) {
 	if strings.Join(deltas, "") != "你好" {
 		t.Fatalf("deltas = %v", deltas)
 	}
-	if resp.Message.Content != "你好" || resp.Usage.PromptTokens != 3 || resp.Usage.CompletionTokens != 2 {
+	if resp.Message.Content != "你好" || resp.Usage.PromptTokens != 3 || resp.Usage.CachedTokens != 2 || resp.Usage.CompletionTokens != 2 {
 		t.Fatalf("resp = %+v", resp)
 	}
 }

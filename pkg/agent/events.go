@@ -14,8 +14,9 @@ const (
 	// EventAssistantMessage 表示收到一条完整的 assistant 消息。
 	EventAssistantMessage = "assistant_message"
 	// EventToolStart 表示开始执行某个工具调用。
-	EventToolStart     = "tool_start"
-	EventBatchRejected = "tool_batch_rejected"
+	EventToolStart       = "tool_start"
+	EventBatchRejected   = "tool_batch_rejected"
+	EventFinishSubmitted = "finish_submitted"
 	// EventToolEnd 表示某个工具调用执行结束。
 	EventToolEnd = "tool_end"
 	// EventContextChanged 表示上下文发生了模型主动或系统触发的变更。
@@ -27,7 +28,9 @@ const (
 	EventTaskState = "task_state"
 	EventReviewEnd = "review_end"
 	// EventError 表示 agent loop 因错误结束。
-	EventError = "error"
+	EventError                 = "error"
+	EventPreferenceUnavailable = "preference_unavailable"
+	EventMemorySelection       = "memory_selection"
 )
 
 // Event 是 agent 运行过程中向外发布的事件，可直接序列化为 JSONL 作为会话轨迹。
@@ -50,6 +53,7 @@ type Event struct {
 	ViewVersion     int          `json:"view_version,omitempty"`
 	Summary         string       `json:"summary,omitempty"`
 	Reason          string       `json:"reason,omitempty"`
+	Candidates      int          `json:"candidates,omitempty"`
 	NextDirection   string       `json:"next_direction,omitempty"`
 	Note            string       `json:"note,omitempty"`
 	RemovedMessages int          `json:"removed_messages,omitempty"`

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -25,26 +26,40 @@ type File struct {
 	ModelProvider  string               `toml:"model_provider"`
 	ModelProviders map[string]Provider  `toml:"model_providers"`
 	Agent          AgentConfig          `toml:"agent"`
+	Memory         *MemoryConfig        `toml:"memory"`
 	Task           *task.Policy         `toml:"task"`
 	MCPServers     map[string]MCPServer `toml:"mcp_servers"`
 }
 
+type MemoryConfig struct {
+	PreferencesFile string      `toml:"preferences_file"`
+	Facts           *FactConfig `toml:"facts"`
+}
+type FactConfig struct {
+	Backend   string `toml:"backend"`
+	Server    string `toml:"server"`
+	BaseURL   string `toml:"base_url"`
+	UserID    string `toml:"user_id"`
+	APIKeyEnv string `toml:"api_key_env"`
+}
+
 // Provider 描述一个 OpenAI 兼容模型服务配置。
 type Provider struct {
-	Name            string            `toml:"name"`
-	BaseURL         string            `toml:"base_url"`
-	WireAPI         string            `toml:"wire_api"`
-	APIKey          string            `toml:"api_key"`
-	APIKeyEnv       string            `toml:"api_key_env"`
-	EnvKey          string            `toml:"env_key"` // Codex 风格别名，等价于 api_key_env
-	APIKeyFile      string            `toml:"api_key_file"`
-	APIKeyFileField string            `toml:"api_key_file_field"`
-	HTTPHeaders     map[string]string `toml:"http_headers"`
-	ReasoningEffort string            `toml:"reasoning_effort"`
-	MaxTokens       int               `toml:"max_tokens"`
-	Temperature     *float64          `toml:"temperature"`
-	MaxRetries      *int              `toml:"max_retries"`
-	RetryBackoffMs  *int              `toml:"retry_backoff_ms"`
+	Name              string            `toml:"name"`
+	BaseURL           string            `toml:"base_url"`
+	WireAPI           string            `toml:"wire_api"`
+	APIKey            string            `toml:"api_key"`
+	APIKeyEnv         string            `toml:"api_key_env"`
+	EnvKey            string            `toml:"env_key"` // Codex 风格别名，等价于 api_key_env
+	APIKeyFile        string            `toml:"api_key_file"`
+	APIKeyFileField   string            `toml:"api_key_file_field"`
+	HTTPHeaders       map[string]string `toml:"http_headers"`
+	ReasoningEffort   string            `toml:"reasoning_effort"`
+	MaxTokens         int               `toml:"max_tokens"`
+	Temperature       *float64          `toml:"temperature"`
+	MaxRetries        *int              `toml:"max_retries"`
+	RetryBackoffMs    *int              `toml:"retry_backoff_ms"`
+	RequestTimeoutSec int               `toml:"request_timeout_sec"`
 }
 
 // LoadAPIKeyFromFile 从 api_key_file 读取 API Key。
@@ -192,6 +207,9 @@ func LoadFile(path string) (*File, error) {
 // 对 MCP env 而言，如果整个值是对未设置变量的引用，则直接省略该环境变量项，
 // 便于把密钥留在宿主环境而不是写进配置文件。
 func expandConfigEnv(f *File) {
+	if f.Memory != nil {
+		f.Memory.PreferencesFile = expandEnvRefs(f.Memory.PreferencesFile)
+	}
 	for name, p := range f.ModelProviders {
 		p.APIKey = expandEnvRefs(p.APIKey)
 		p.APIKeyFile = expandEnvRefs(p.APIKeyFile)
@@ -259,6 +277,29 @@ func (f *File) Validate() error {
 			return err
 		}
 	}
+	if m := f.Memory; m != nil {
+		if m.PreferencesFile != "" && !filepath.IsAbs(m.PreferencesFile) {
+			return fmt.Errorf("memory.preferences_file 需要绝对路径")
+		}
+		if b := m.Facts; b != nil {
+			switch b.Backend {
+			case "official_mcp":
+				if b.Server == "" || b.BaseURL != "" || b.APIKeyEnv != "" {
+					return fmt.Errorf("official_mcp 需要 memory.facts.server，不使用 base_url 或 api_key_env")
+				}
+			case "mem0":
+				u, e := url.Parse(b.BaseURL)
+				if e != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.TrimSpace(b.UserID) == "" || b.Server != "" {
+					return fmt.Errorf("mem0 需要有效的 HTTP(S) base_url 和固定的 user_id，不使用 server")
+				}
+				if b.APIKeyEnv != "" && !envNamePattern.MatchString(b.APIKeyEnv) {
+					return fmt.Errorf("memory.facts.api_key_env 不是有效环境变量名")
+				}
+			default:
+				return fmt.Errorf("memory.facts.backend 仅支持 official_mcp 或 mem0")
+			}
+		}
+	}
 	for name, p := range f.ModelProviders {
 		if strings.TrimSpace(name) == "" {
 			return fmt.Errorf("model_providers 中存在空名称")
@@ -276,6 +317,9 @@ func (f *File) Validate() error {
 		}
 		if p.MaxRetries != nil && *p.MaxRetries < 0 {
 			return fmt.Errorf("model_providers.%s.max_retries 不能为负数（0 表示关闭重试）", name)
+		}
+		if p.RequestTimeoutSec < 0 || uint64(p.RequestTimeoutSec) > uint64(math.MaxInt64/1_000_000_000) {
+			return fmt.Errorf("model_providers.%s.request_timeout_sec 超出有效范围", name)
 		}
 		if p.RetryBackoffMs != nil && *p.RetryBackoffMs < 0 {
 			return fmt.Errorf("model_providers.%s.retry_backoff_ms 不能为负数", name)

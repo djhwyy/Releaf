@@ -4,12 +4,69 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djhwyy/Releaf/pkg/tool"
 )
+
+func TestMCPTimeoutPhases(t *testing.T) {
+	for _, phase := range []string{"queued", "writing", "reply"} {
+		t.Run(phase, func(t *testing.T) {
+			rd, wr := io.Pipe()
+			defer rd.Close()
+			defer wr.Close()
+			c := &Client{stdin: wr, closed: make(chan struct{}), writeGate: make(chan struct{}, 1), pending: make(map[int64]chan pendingResult)}
+			var lines chan int
+			switch phase {
+			case "queued":
+				c.writeGate <- struct{}{}
+			case "reply":
+				lines = make(chan int, 1)
+				go func() {
+					sc := bufio.NewScanner(rd)
+					n := 0
+					for sc.Scan() {
+						n++
+					}
+					lines <- n
+				}()
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			_, err := c.call(ctx, "tools/call", nil)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal(err)
+			}
+			if phase == "queued" && !strings.Contains(err.Error(), "未发送") {
+				t.Fatal(err)
+			}
+			if phase != "queued" && !strings.Contains(err.Error(), "未知") {
+				t.Fatal(err)
+			}
+			select {
+			case <-c.closed:
+				if phase != "writing" {
+					t.Fatal("连接不应关闭")
+				}
+			default:
+				if phase == "writing" {
+					t.Fatal("应关闭阻塞写连接")
+				}
+			}
+			if lines != nil {
+				wr.Close()
+				if n := <-lines; n != 1 {
+					t.Fatalf("工具请求被发送 %d 次", n)
+				}
+			}
+		})
+	}
+}
 
 // TestMCPHelperProcess 在子进程中被拉起，充当一个最小 MCP stdio server。
 func TestMCPHelperProcess(t *testing.T) {

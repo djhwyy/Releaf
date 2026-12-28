@@ -139,6 +139,20 @@ func (r *Registry) DeferredSpecs() []Spec {
 	return out
 }
 
+// LoadedDeferred 按注册顺序返回已加载的 deferred 工具名称，供会话快照持久化。
+func (r *Registry) LoadedDeferred() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []string
+	for _, name := range r.order {
+		e := r.entries[name]
+		if e.deferred && e.loaded {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
 // LoadDeferred 加载指定的额外工具，返回新加载成功的名称与不存在的名称。
 func (r *Registry) LoadDeferred(names []string) (loaded []string, unknown []string) {
 	r.mu.Lock()

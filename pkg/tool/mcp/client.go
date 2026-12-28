@@ -60,11 +60,11 @@ type pendingResult struct {
 
 // Client 是一个运行中的 stdio MCP server 连接。
 type Client struct {
-	cfg     ServerConfig
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	stdout  io.ReadCloser
-	writeMu sync.Mutex
+	cfg       ServerConfig
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	stdout    io.ReadCloser
+	writeGate chan struct{}
 
 	mu      sync.Mutex
 	pending map[int64]chan pendingResult
@@ -90,6 +90,7 @@ func Start(ctx context.Context, cfg ServerConfig) (*Client, error) {
 		return nil, fmt.Errorf("MCP server %s 缺少 command", cfg.Name)
 	}
 	cmd := exec.Command(cfg.Command, cfg.Args...)
+	cmd.WaitDelay = time.Second
 	if cfg.Dir != "" {
 		cmd.Dir = cfg.Dir
 	}
@@ -111,13 +112,14 @@ func Start(ctx context.Context, cfg ServerConfig) (*Client, error) {
 	}
 
 	c := &Client{
-		cfg:     cfg,
-		cmd:     cmd,
-		stdin:   stdin,
-		stdout:  stdout,
-		pending: make(map[int64]chan pendingResult),
-		closed:  make(chan struct{}),
-		stderr:  stderr,
+		cfg:       cfg,
+		cmd:       cmd,
+		stdin:     stdin,
+		stdout:    stdout,
+		pending:   make(map[int64]chan pendingResult),
+		closed:    make(chan struct{}),
+		writeGate: make(chan struct{}, 1),
+		stderr:    stderr,
 	}
 	go c.readLoop()
 
@@ -197,7 +199,7 @@ func (c *Client) initialize(ctx context.Context) error {
 		return fmt.Errorf("解析 initialize 响应失败: %w", err)
 	}
 	c.info = initRes.ServerInfo
-	return c.notify("notifications/initialized", nil)
+	return c.notify(ctx, "notifications/initialized", nil)
 }
 
 // ToolInfo 是 MCP tools/list 返回的单个工具定义。
@@ -354,7 +356,7 @@ func (c *Client) call(ctx context.Context, method string, params any) (json.RawM
 	if err != nil {
 		return nil, err
 	}
-	if err := c.writeLine(data); err != nil {
+	if err := c.writeLine(ctx, data); err != nil {
 		return nil, err
 	}
 
@@ -377,11 +379,11 @@ func (c *Client) call(ctx context.Context, method string, params any) (json.RawM
 	case <-c.closed:
 		return nil, c.closedError()
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, fmt.Errorf("MCP %s 已发送，等待回包中止，远端执行结果未知: %w", method, ctx.Err())
 	}
 }
 
-func (c *Client) notify(method string, params any) error {
+func (c *Client) notify(ctx context.Context, method string, params any) error {
 	msg := map[string]any{
 		"jsonrpc": "2.0",
 		"method":  method,
@@ -393,17 +395,52 @@ func (c *Client) notify(method string, params any) error {
 	if err != nil {
 		return err
 	}
-	return c.writeLine(data)
+	return c.writeLine(ctx, data)
 }
 
-func (c *Client) writeLine(data []byte) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	data = append(data, '\n')
-	if _, err := c.stdin.Write(data); err != nil {
-		return fmt.Errorf("写入 MCP server %s 失败: %w", c.cfg.Name, err)
+func (c *Client) writeLine(ctx context.Context, data []byte) error {
+	select {
+	case c.writeGate <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("MCP 请求未发送: %w", ctx.Err())
+	case <-c.closed:
+		return c.closedError()
 	}
-	return nil
+	defer func() { <-c.writeGate }()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("MCP 请求未发送: %w", err)
+	}
+	select {
+	case <-c.closed:
+		return c.closedError()
+	default:
+	}
+	data = append(data, '\n')
+	// A partial JSON line cannot be resumed safely. Invalidate the transport
+	// before releasing the gate if cancellation intersects an active write.
+	abort := func(err error) error {
+		err = fmt.Errorf("写入 MCP server %s 中止，连接关闭，远端执行结果未知: %w", c.cfg.Name, err)
+		c.markClosed(err)
+		_ = c.stdin.Close()
+		if c.cmd != nil && c.cmd.Process != nil {
+			_ = c.cmd.Process.Kill()
+		}
+		return err
+	}
+	written := make(chan error, 1)
+	go func() { _, err := c.stdin.Write(data); written <- err }()
+	select {
+	case err := <-written:
+		if err != nil {
+			return abort(err)
+		}
+		return nil
+	case <-ctx.Done():
+		return abort(ctx.Err())
+	case <-c.closed:
+		_ = c.stdin.Close()
+		return c.closedError()
+	}
 }
 
 func (c *Client) readLoop() {
@@ -447,7 +484,9 @@ func (c *Client) handleLine(line []byte) {
 				Error:   map[string]any{"code": -32601, "message": "method not found"},
 			}
 			if data, err := json.Marshal(resp); err == nil {
-				_ = c.writeLine(data)
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_ = c.writeLine(ctx, data)
+				cancel()
 			}
 		}
 		return

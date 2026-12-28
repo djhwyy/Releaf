@@ -26,12 +26,12 @@ func TestRecoveryFindsArchivedEvidenceWithoutImportingSearchTrail(t *testing.T) 
 	childTurns := 0
 	client.respond = func(req *llm.ChatRequest) (*llm.ChatResponse, error) {
 		if containsName(toolNames(req), ToolNameDelegateTask) {
-			last := req.Messages[len(req.Messages)-1]
+			last := req.Messages[len(req.Messages)-2]
 			if last.Role == llm.RoleTool {
 				if !strings.Contains(last.Content, evidence) || strings.Contains(llmMessagesText(req.Messages), "检索专用标记") {
 					t.Fatalf("父请求未隔离检索过程: %s", llmMessagesText(req.Messages))
 				}
-				return textResponse("已核实"), nil
+				return call("finish", `{"answer":"已核实"}`), nil
 			}
 			return call(ToolNameDelegateTask, `{"type":"context_recovery","task":"找出历史结论"}`), nil
 		}
@@ -40,10 +40,10 @@ func TestRecoveryFindsArchivedEvidenceWithoutImportingSearchTrail(t *testing.T) 
 			t.Errorf("unexpected recovery tools: %v", names)
 		}
 		childTurns++
-		last := req.Messages[len(req.Messages)-1].Content
+		last := req.Messages[len(req.Messages)-2].Content
 		switch childTurns {
 		case 1:
-			if len(req.Messages) != 2 || strings.Contains(llmMessagesText(req.Messages), "已切换方向") {
+			if len(req.Messages) != 3 || strings.Contains(llmMessagesText(req.Messages), "已切换方向") {
 				t.Error("recovery inherited parent messages")
 			}
 			return call("parent_inspect", `{"query":"历史回执"}`), nil
