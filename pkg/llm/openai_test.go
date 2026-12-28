@@ -333,3 +333,47 @@ func TestOpenAICachedTokensParsing(t *testing.T) {
 		t.Fatalf("unexpected stream usage: %+v", resp2.Usage)
 	}
 }
+
+func TestStreamOptionsIncludeUsageAndFallback(t *testing.T) {
+	var calls int32
+	var sawIncludeUsage []bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&calls, 1)
+		var body struct {
+			Stream        bool `json:"stream"`
+			StreamOptions *struct {
+				IncludeUsage bool `json:"include_usage"`
+			} `json:"stream_options"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		hasOpt := body.StreamOptions != nil && body.StreamOptions.IncludeUsage
+		sawIncludeUsage = append(sawIncludeUsage, hasOpt)
+		if hasOpt {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"message":"unknown field: stream_options","type":"invalid_request_error"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok-%d\"},\"finish_reason\":\"stop\"}]}\n\n", n)
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	client := NewOpenAIClient(OpenAIConfig{BaseURL: srv.URL, Model: "m", MaxRetries: 1, RetryBackoff: time.Millisecond})
+	// 第一次调用：默认带 stream_options -> 遇 400 自动降级重试成功
+	resp1, err := client.StreamChat(context.Background(), &ChatRequest{Messages: []Message{{Role: RoleUser, Content: "hi"}}}, nil)
+	if err != nil || resp1.Message.Content != "ok-2" {
+		t.Fatalf("first stream call failed: resp=%+v err=%v", resp1, err)
+	}
+	// 第二次调用：记住降级标记，直接不再发送 stream_options（仅 1 次 HTTP 请求）
+	resp2, err := client.StreamChat(context.Background(), &ChatRequest{Messages: []Message{{Role: RoleUser, Content: "hi2"}}}, nil)
+	if err != nil || resp2.Message.Content != "ok-3" {
+		t.Fatalf("second stream call failed: resp=%+v err=%v", resp2, err)
+	}
+	if len(sawIncludeUsage) != 3 || !sawIncludeUsage[0] || sawIncludeUsage[1] || sawIncludeUsage[2] {
+		t.Fatalf("unexpected stream_options sequence: %v", sawIncludeUsage)
+	}
+}

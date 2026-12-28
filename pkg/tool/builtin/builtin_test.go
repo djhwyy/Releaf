@@ -186,3 +186,84 @@ func TestBashLimitedBufferHeadTail(t *testing.T) {
 		t.Fatalf("unexpected head/tail output: %q", got)
 	}
 }
+
+func TestGlobGrepAndSymlinkContainment(t *testing.T) {
+	reg, dir := newTestRegistry(t)
+
+	// 准备嵌套目录、噪声目录、二进制文件和目录外软链接
+	for rel, content := range map[string]string{
+		"pkg/a.go":            "package pkg\nfunc Hello() string { return \"world\" }\n",
+		"pkg/sub/b.go":        "package sub\n// TODO: check price\nfunc ExportCSV() {}\n",
+		"README.md":           "# Hello\nexport csv guide\n",
+		".git/config":         "Hello secret git\n",
+		"node_modules/x/a.go": "Hello vendor noise\n",
+	} {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pkg/bin.dat"), []byte("Hello\x00binary"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.go")
+	if err := os.WriteFile(secret, []byte("Hello OUTSIDE_SECRET\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(dir, "pkg/escape.go")); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. glob 递归匹配，自动跳过 .git、node_modules 与逃逸软链接
+	res := call(t, reg, "glob", map[string]any{"pattern": "**/*.go"})
+	if res.IsError {
+		t.Fatalf("glob error: %+v", res)
+	}
+	if !strings.Contains(res.Content, "pkg/a.go") || !strings.Contains(res.Content, "pkg/sub/b.go") {
+		t.Fatalf("glob missing matches:\n%s", res.Content)
+	}
+	for _, skip := range []string{"node_modules", ".git", "escape.go"} {
+		if strings.Contains(res.Content, skip) {
+			t.Fatalf("glob should skip %s:\n%s", skip, res.Content)
+		}
+	}
+
+	// 2. grep 支持正则、files_only、ignore_case、context_lines、glob 过滤，并跳过二进制和逃逸软链接
+	res = call(t, reg, "grep", map[string]any{"pattern": "Hello", "files_only": true})
+	if res.IsError {
+		t.Fatalf("grep files_only error: %+v", res)
+	}
+	if !strings.Contains(res.Content, "pkg/a.go") || !strings.Contains(res.Content, "README.md") {
+		t.Fatalf("grep files_only output:\n%s", res.Content)
+	}
+	for _, skip := range []string{"bin.dat", "node_modules", ".git", "escape.go", "OUTSIDE_SECRET"} {
+		if strings.Contains(res.Content, skip) {
+			t.Fatalf("grep should skip %s:\n%s", skip, res.Content)
+		}
+	}
+
+	res = call(t, reg, "grep", map[string]any{
+		"pattern":       "exportcsv",
+		"ignore_case":   true,
+		"glob":          "*.go",
+		"context_lines": 1,
+	})
+	if res.IsError {
+		t.Fatalf("grep context error: %+v", res)
+	}
+	if !strings.Contains(res.Content, "pkg/sub/b.go:3: func ExportCSV()") || !strings.Contains(res.Content, "pkg/sub/b.go-2- // TODO: check price") {
+		t.Fatalf("grep context output:\n%s", res.Content)
+	}
+
+	// 3. 符号链接逃逸校验：read_file 与 grep 均拒绝指向 workdir 之外的软链接
+	if r := call(t, reg, "read_file", map[string]any{"path": "pkg/escape.go"}); !r.IsError {
+		t.Fatalf("read_file should reject symlink outside workdir: %+v", r)
+	}
+	if r := call(t, reg, "grep", map[string]any{"pattern": "OUTSIDE_SECRET", "path": "pkg/escape.go"}); !r.IsError {
+		t.Fatalf("grep should reject symlink outside workdir: %+v", r)
+	}
+}

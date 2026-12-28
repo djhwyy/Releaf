@@ -54,7 +54,7 @@ func TestEndToEndWithOpenAIClient(t *testing.T) {
 			for _, tl := range body.Tools {
 				toolSet[tl.Function.Name] = true
 			}
-			for _, want := range []string{"read_file", "bash", "context_inspect", "context_edit", "context_read"} {
+			for _, want := range []string{"read_file", "glob", "grep", "bash", "context_inspect", "context_edit", "context_read"} {
 				if !toolSet[want] {
 					t.Errorf("缺少工具 %s", want)
 				}

@@ -21,7 +21,8 @@ const (
 )
 
 type workspace struct {
-	root string
+	root     string
+	realRoot string
 }
 
 func newWorkspace(root string) (*workspace, error) {
@@ -32,10 +33,15 @@ func newWorkspace(root string) (*workspace, error) {
 	if err != nil {
 		return nil, fmt.Errorf("解析工作目录失败: %w", err)
 	}
-	return &workspace{root: filepath.Clean(abs)}, nil
+	clean := filepath.Clean(abs)
+	realRoot := clean
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		realRoot = filepath.Clean(resolved)
+	}
+	return &workspace{root: clean, realRoot: realRoot}, nil
 }
 
-// resolve 把模型传入的路径限制在工作目录内，避免读写工作目录之外的文件。
+// resolve 把模型传入的路径限制在工作目录内，并校验符号链接真实目标不越界。
 func (w *workspace) resolve(p string) (string, error) {
 	p = strings.TrimSpace(p)
 	if p == "" {
@@ -54,7 +60,47 @@ func (w *workspace) resolve(p string) (string, error) {
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("路径 %q 超出工作目录 %s", p, w.root)
 	}
+	if err := w.checkSymlinkWithinRoot(p, abs); err != nil {
+		return "", err
+	}
 	return abs, nil
+}
+
+func (w *workspace) checkSymlinkWithinRoot(orig, abs string) error {
+	realRoot := w.realRoot
+	if resolved, err := filepath.EvalSymlinks(w.root); err == nil {
+		realRoot = filepath.Clean(resolved)
+	}
+	probe := abs
+	for {
+		if _, err := os.Lstat(probe); err == nil {
+			realProbe, err := filepath.EvalSymlinks(probe)
+			if err != nil {
+				// 悬空软链接：若目标是相对或绝对外部路径则拒绝。
+				if target, readErr := os.Readlink(probe); readErr == nil {
+					resolvedTarget := target
+					if !filepath.IsAbs(resolvedTarget) {
+						resolvedTarget = filepath.Join(filepath.Dir(probe), resolvedTarget)
+					}
+					resolvedTarget = filepath.Clean(resolvedTarget)
+					if r, relErr := filepath.Rel(w.root, resolvedTarget); relErr != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+						return fmt.Errorf("路径 %q 通过符号链接超出工作目录 %s", orig, w.root)
+					}
+				}
+				return nil
+			}
+			rel, err := filepath.Rel(realRoot, filepath.Clean(realProbe))
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return fmt.Errorf("路径 %q 通过符号链接超出工作目录 %s", orig, w.root)
+			}
+			return nil
+		}
+		parent := filepath.Dir(probe)
+		if parent == probe {
+			return nil
+		}
+		probe = parent
+	}
 }
 
 // RegisterAll 注册内置的文件与命令工具。
@@ -68,6 +114,8 @@ func RegisterAll(r *tool.Registry, workdir string) error {
 		newWriteFileTool(w),
 		newEditFileTool(w),
 		newListFilesTool(w),
+		newGlobTool(w),
+		newGrepTool(w),
 		newBashTool(w),
 	}
 	for _, t := range tools {

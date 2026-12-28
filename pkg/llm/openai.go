@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -42,9 +43,10 @@ type OpenAIConfig struct {
 
 // OpenAIClient 实现 OpenAI 兼容协议的模型调用，支持流式/非流式与失败重试。
 type OpenAIClient struct {
-	cfg        OpenAIConfig
-	httpClient *http.Client
-	endpoint   string
+	cfg                OpenAIConfig
+	httpClient         *http.Client
+	endpoint           string
+	disableStreamUsage atomic.Bool
 }
 
 // NewOpenAIClient 创建客户端；BaseURL 既可传 "https://host/v1"，也可直接传完整的 ".../chat/completions"。
@@ -126,11 +128,20 @@ func (c *OpenAIClient) streamOnce(ctx context.Context, req *ChatRequest, onDelta
 	if c.cfg.WireAPI == WireAPIResponses {
 		return c.streamChatResponses(ctx, req, onDelta)
 	}
+	sentStreamUsage := !c.disableStreamUsage.Load()
 	payload, err := c.buildPayload(req, true)
 	if err != nil {
 		return nil, err
 	}
 	resp, err := c.doPost(ctx, payload, true)
+	if err != nil && sentStreamUsage && isStreamOptionsRejected(err) {
+		c.disableStreamUsage.Store(true)
+		payload, err = c.buildPayload(req, true)
+		if err != nil {
+			return nil, err
+		}
+		resp, err = c.doPost(ctx, payload, true)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -291,6 +302,9 @@ func (c *OpenAIClient) buildPayload(req *ChatRequest, stream bool) ([]byte, erro
 		MaxTokens:       req.MaxTokens,
 		Stream:          stream,
 		ReasoningEffort: c.cfg.ReasoningEffort,
+	}
+	if stream && !c.disableStreamUsage.Load() {
+		payload.StreamOptions = &wireStreamOptions{IncludeUsage: true}
 	}
 	if payload.Temperature == nil {
 		payload.Temperature = c.cfg.DefaultTemperature
@@ -535,15 +549,29 @@ func truncateString(s string, maxRunes int) string {
 
 // ---------- 请求侧 wire 结构 ----------
 
+func isStreamOptionsRejected(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || (apiErr.StatusCode != http.StatusBadRequest && apiErr.StatusCode != http.StatusUnprocessableEntity) {
+		return false
+	}
+	text := strings.ToLower(apiErr.Message + " " + apiErr.Body)
+	return strings.Contains(text, "stream_options") || strings.Contains(text, "include_usage")
+}
+
 type wireRequest struct {
-	Model           string        `json:"model"`
-	Messages        []wireMessage `json:"messages"`
-	Tools           []wireTool    `json:"tools,omitempty"`
-	ToolChoice      any           `json:"tool_choice,omitempty"`
-	Temperature     *float64      `json:"temperature,omitempty"`
-	MaxTokens       int           `json:"max_tokens,omitempty"`
-	Stream          bool          `json:"stream,omitempty"`
-	ReasoningEffort string        `json:"reasoning_effort,omitempty"`
+	Model           string             `json:"model"`
+	Messages        []wireMessage      `json:"messages"`
+	Tools           []wireTool         `json:"tools,omitempty"`
+	ToolChoice      any                `json:"tool_choice,omitempty"`
+	Temperature     *float64           `json:"temperature,omitempty"`
+	MaxTokens       int                `json:"max_tokens,omitempty"`
+	Stream          bool               `json:"stream,omitempty"`
+	StreamOptions   *wireStreamOptions `json:"stream_options,omitempty"`
+	ReasoningEffort string             `json:"reasoning_effort,omitempty"`
+}
+
+type wireStreamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
 }
 
 type wireMessage struct {

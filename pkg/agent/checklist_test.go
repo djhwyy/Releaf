@@ -7,6 +7,7 @@ import (
 
 	"github.com/djhwyy/Releaf/pkg/llm"
 	"github.com/djhwyy/Releaf/pkg/task"
+	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
 func TestReviewReservesVerdictRound(t *testing.T) {
@@ -168,5 +169,39 @@ func TestIndependentReviewSeesLargeCandidateInFull(t *testing.T) {
 	}
 	if !reviewerSawMarker {
 		t.Fatal("独立审查者未能看到超过 32 KiB 的候选答复中间正文")
+	}
+}
+
+func TestIndependentReviewAllowsReadOnlySearchToolsOnly(t *testing.T) {
+	reg := tool.NewRegistry()
+	for _, name := range []string{"read_file", "list_files", "glob", "grep", "write_file", "edit_file", "bash"} {
+		if err := reg.Register(echoTool(name, nil)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var reviewerTools []string
+	c := newFakeClient(func(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		if strings.HasPrefix(req.Messages[0].Content, reviewPrompt) {
+			for _, s := range req.Tools {
+				reviewerTools = append(reviewerTools, s.Name)
+			}
+			return &llm.ChatResponse{Message: llm.Message{Content: `{"status":"complete","reason":"ok"}`}}, nil
+		}
+		return &llm.ChatResponse{Message: submit("完成")}, nil
+	})
+	a := New(c, reg, nil, Options{Task: &TaskOptions{}})
+	if _, err := a.Run(context.Background(), "核对代码"); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(reviewerTools, ",")
+	for _, want := range []string{"read_file", "list_files", "glob", "grep", "review_inspect", "review_read"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("独立审查缺少只读工具 %s: %v", want, reviewerTools)
+		}
+	}
+	for _, forbid := range []string{"write_file", "edit_file", "bash"} {
+		if strings.Contains(got, forbid) {
+			t.Fatalf("独立审查不应获得写/执行工具 %s: %v", forbid, reviewerTools)
+		}
 	}
 }

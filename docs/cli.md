@@ -24,6 +24,70 @@ api_key_env = "RELEAF_MODEL_KEY"
 
 将密钥放入 `RELEAF_MODEL_KEY` 环境变量。这里的变量名由 `api_key_env` 指定，并非 Releaf 的固定名称。配置文件位置按 `-config`、`RELEAF_CONFIG`、默认路径的顺序选择，不自动加载启动目录的 `harness.toml`。运行参数以显式命令行选项优先，其次是 TOML，再是环境变量和内置默认值。
 
+### 常见模型服务配置片段
+
+以下片段可直接复制到 `~/.releaf/config.toml`，按实际模型名和环境变量名替换即可：
+
+<details>
+<summary>OpenAI（Responses API）</summary>
+
+```toml
+model = "gpt-5.2"
+model_provider = "openai"
+
+[model_providers.openai]
+base_url = "https://api.openai.com/v1"
+wire_api = "responses"
+api_key_env = "OPENAI_API_KEY"
+```
+
+</details>
+
+<details>
+<summary>DeepSeek</summary>
+
+```toml
+model = "deepseek-chat"
+model_provider = "deepseek"
+
+[model_providers.deepseek]
+base_url = "https://api.deepseek.com/v1"
+wire_api = "chat_completions"
+api_key_env = "DEEPSEEK_API_KEY"
+```
+
+</details>
+
+<details>
+<summary>OpenRouter</summary>
+
+```toml
+model = "anthropic/claude-sonnet-4"
+model_provider = "openrouter"
+
+[model_providers.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+wire_api = "chat_completions"
+api_key_env = "OPENROUTER_API_KEY"
+```
+
+</details>
+
+<details>
+<summary>本地 Ollama / vLLM（无需真实密钥）</summary>
+
+```toml
+model = "qwen2.5-coder:32b"
+model_provider = "local"
+
+[model_providers.local]
+base_url = "http://localhost:11434/v1"  # vLLM 默认 http://localhost:8000/v1
+wire_api = "chat_completions"
+api_key = "ollama"                      # 本地无鉴权服务填任意非空占位即可
+```
+
+</details>
+
 ## 请求超时与取消
 
 模型 provider 可设置 `request_timeout_sec`（默认 300 秒），从每次 HTTP 尝试开始计时，覆盖等待响应头、读取完整正文或流式输出。超时、临时网络故障或流意外结束时，按同一个 `max_retries` 预算重新请求本轮输入（默认最多重试 3 次）；每次尝试有完整时限。用户取消及 401/403 不重试。失败尝试的工具调用不会执行；已显示的流式进度是临时内容，重试时可能重复。没有按整个任务耗时自动取消的机制。
@@ -79,8 +143,22 @@ printf '%s\n' '把这段文字改成一句话：我们计划在下周进行发�
 | `~/.releaf/config.toml` | 模型、Agent、MCP 和任务验收配置 |
 | `~/.releaf/skills/` | 会话共用的 Skills |
 | `~/.releaf/workspaces/<ID>/` | 会话文件和交付物 |
-| `~/.releaf/sessions/<ID>.state.json` | 用于恢复的原始记录、工作视图及任务状态 |
+| `~/.releaf/sessions/<ID>.state.json` | 用于恢复的原始记录、工作视图、已加载的 deferred 工具及任务状态 |
 | `~/.releaf/sessions/<ID>.jsonl` | 用于复盘的事件流，包括工具和子 Agent 事件 |
+
+## 查看上下文变更与缓存命中轨迹
+
+主会话与子 Agent 的所有运行事件都会以 JSONL 写入 `~/.releaf/sessions/<ID>.jsonl`。可直接用 `jq` 复盘自主上下文编辑的效果和 Prompt Cache 命中率：
+
+```bash
+# 查看所有主动编辑与两级自动压缩（edit / micro_compact / auto_compact）
+jq -c 'select(.type == "context_changed") | {turn, action, view_version, tokens_before, tokens_after}' \
+  ~/.releaf/sessions/<ID>.jsonl
+
+# 查看每一轮的真实 prompt_tokens、cached_tokens 与单轮耗时
+jq -c 'select(.usage != null and .type != "done") | {turn, type, duration_ms, prompt: .usage.prompt_tokens, cached: (.usage.cached_tokens // 0), completion: .usage.completion_tokens}' \
+  ~/.releaf/sessions/<ID>.jsonl
+```
 
 `-workdir` 指定**父目录**。例如 `./releaf -workdir ./runs -session demo "查看工作目录"` 的实际工具目录是 `./runs/demo/`。恢复时要沿用相同的工作目录父路径、会话存储路径和 ID；快照不会重建被移动或删除的文件。独立工作目录也不是系统沙箱：bash 仍以当前用户的权限运行。
 

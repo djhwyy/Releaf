@@ -23,6 +23,8 @@ func TestDefaultSystemPromptSections(t *testing.T) {
 		"context_read",
 		"delegate_task",
 		"load_skill",
+		"glob",
+		"grep",
 		"AGENTS.md",
 	} {
 		if !strings.Contains(prompt, section) {
