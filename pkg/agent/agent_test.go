@@ -173,7 +173,7 @@ func TestAgentLoopToolCallThenFinal(t *testing.T) {
 	if len(reqs) != 2 {
 		t.Fatalf("requests = %d", len(reqs))
 	}
-	if len(reqs[0].Tools) != 2 || reqs[0].Tools[0].Name != "echo" || reqs[0].Tools[1].Name != "finish" {
+	if len(reqs[0].Tools) != 3 || reqs[0].Tools[0].Name != "echo" || reqs[0].Tools[1].Name != planTool || reqs[0].Tools[2].Name != "finish" {
 		t.Fatalf("first request tools = %+v", reqs[0].Tools)
 	}
 	previous := 0
@@ -282,7 +282,7 @@ func TestAgentRejectsMixedEditBeforeToolsAndRegenerates(t *testing.T) {
 				},
 			}}, nil
 		case 2:
-			if len(req.Messages) != 3 || !strings.Contains(req.Messages[2].Content, editBatchRejection) {
+			if len(req.Messages) != 4 || !strings.Contains(req.Messages[3].Content, editBatchRejection) {
 				t.Fatalf("重试应保留原工作视图并说明拒绝原因: %+v", req.Messages)
 			}
 			return &llm.ChatResponse{Message: llm.Message{ToolCalls: []llm.ToolCall{{
@@ -303,6 +303,7 @@ func TestAgentRejectsMixedEditBeforeToolsAndRegenerates(t *testing.T) {
 	})
 
 	mgr := contextmgr.New()
+	mgr.Append(&llm.Message{Role: llm.RoleAssistant, Content: "旧方向排查"})
 	reg := tool.NewRegistry()
 	if err := reg.Register(echoTool("echo", &echoCount)); err != nil {
 		t.Fatal(err)
@@ -507,7 +508,7 @@ func TestAgentTwoStageMicroCompactBeforeLLMAndSkipReasons(t *testing.T) {
 	}
 	ag := New(client, reg, mgr, Options{
 		SystemPrompt:          "sys",
-		AutoCompactTokens:     3600,
+		AutoCompactTokens:     4200,
 		AutoCompactKeepRecent: 1,
 		OnEvent:               func(ev Event) { events = append(events, ev) },
 	})
@@ -703,6 +704,160 @@ func TestAgentRejectsIncompleteFinishReasonWithoutExecutingTools(t *testing.T) {
 	}
 	if atomic.LoadInt32(&executed) != 0 {
 		t.Fatalf("模型输出不完整时不应执行任何工具，实际执行 %d 次", executed)
+	}
+}
+
+func TestAgentRecoversFromLengthTruncationAndStopsOnContentFilter(t *testing.T) {
+	var executed int32
+	reg := tool.NewRegistry()
+	if err := reg.Register(echoTool("echo", &executed)); err != nil {
+		t.Fatal(err)
+	}
+	turn := 0
+	sawRetryHint := false
+	client := newFakeClient(func(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		turn++
+		if turn == 1 {
+			return &llm.ChatResponse{
+				FinishReason: "length",
+				Message: llm.Message{
+					Role: llm.RoleAssistant,
+					ToolCalls: []llm.ToolCall{{
+						ID: "c1", Type: "function",
+						Function: llm.FunctionCall{Name: "echo", Arguments: `{"text":"truncated"}`},
+					}},
+				},
+			}, nil
+		}
+		if turn == 2 {
+			tail := req.Messages[len(req.Messages)-1].Content
+			if strings.Contains(tail, "finish_reason=length") && strings.Contains(tail, "缩小单次输出粒度") {
+				sawRetryHint = true
+			}
+			return &llm.ChatResponse{
+				FinishReason: "tool_calls",
+				Message: llm.Message{
+					Role: llm.RoleAssistant,
+					ToolCalls: []llm.ToolCall{{
+						ID: "c2", Type: "function",
+						Function: llm.FunctionCall{Name: "echo", Arguments: `{"text":"ok"}`},
+					}},
+				},
+			}, nil
+		}
+		return &llm.ChatResponse{Message: submit("恢复完成")}, nil
+	})
+	var events []Event
+	ag := New(client, reg, nil, Options{SystemPrompt: "sys", MaxTurns: 5, OnEvent: func(ev Event) { events = append(events, ev) }})
+	res, err := ag.Run(context.Background(), "写长文档")
+	if err != nil || res.FinalText != "恢复完成" {
+		t.Fatalf("期望从单次 length 截断恢复: res=%+v err=%v", res, err)
+	}
+	if !sawRetryHint || atomic.LoadInt32(&executed) != 1 || !hasEvent(events, EventBatchRejected) {
+		t.Fatalf("恢复行为不符合预期: sawRetryHint=%v executed=%d", sawRetryHint, atomic.LoadInt32(&executed))
+	}
+
+	// content_filter 仍应立即失败，不走软重试。
+	filterCalls := 0
+	filterClient := newFakeClient(func(_ context.Context, _ *llm.ChatRequest) (*llm.ChatResponse, error) {
+		filterCalls++
+		return &llm.ChatResponse{FinishReason: "content_filter", Message: llm.Message{Role: llm.RoleAssistant, Content: "blocked"}}, nil
+	})
+	ag2 := New(filterClient, reg, nil, Options{SystemPrompt: "sys", MaxTurns: 5})
+	if _, err := ag2.Run(context.Background(), "测试过滤"); err == nil || !strings.Contains(err.Error(), "content_filter") || filterCalls != 1 {
+		t.Fatalf("content_filter 应立即失败且不重试: err=%v calls=%d", err, filterCalls)
+	}
+}
+
+func TestAgentTurnBudgetWarningOnlyInFinalTenPercent(t *testing.T) {
+	reg := tool.NewRegistry()
+	_ = reg.Register(echoTool("echo", nil))
+	turn := 0
+	var warnedTurns []int
+	var sawFinalFinishDirective bool
+	client := newFakeClient(func(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		turn++
+		tail := req.Messages[len(req.Messages)-1].Content
+		if strings.Contains(tail, "[轮次预算提醒]") {
+			warnedTurns = append(warnedTurns, turn)
+		}
+		if turn == 10 && strings.Contains(tail, "最后一轮") && strings.Contains(tail, "立即单独调用 finish") {
+			sawFinalFinishDirective = true
+		}
+		if turn == 10 {
+			return &llm.ChatResponse{Message: submit("在第 10 轮收口")}, nil
+		}
+		return &llm.ChatResponse{Message: llm.Message{
+			Role: llm.RoleAssistant,
+			ToolCalls: []llm.ToolCall{{
+				ID: fmt.Sprintf("c%d", turn), Type: "function",
+				Function: llm.FunctionCall{Name: "echo", Arguments: `{"text":"step"}`},
+			}},
+		}}, nil
+	})
+	ag := New(client, reg, nil, Options{SystemPrompt: "sys", MaxTurns: 10})
+	res, err := ag.Run(context.Background(), "推进十轮")
+	if err != nil || res.FinalText != "在第 10 轮收口" {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	// MaxTurns=10 时 10% 为 1 轮，仅在第 10 轮提示，前 9 轮静默。
+	if len(warnedTurns) != 1 || warnedTurns[0] != 10 {
+		t.Fatalf("期望仅在最后 10%% 轮次提醒（[10]），实际=%v", warnedTurns)
+	}
+	if !sawFinalFinishDirective {
+		t.Fatal("最后一轮缺少明确要求立即调用 finish 的强收口提示")
+	}
+}
+
+func TestAgentMicroCompactLowWaterTriggersLevel2(t *testing.T) {
+	// 验证：当一级微压缩仅把估算略微压到阈值以下（仍在阈值 75% 以上）时，
+	// 不应停在高水位悬崖边抖动，而应继续触发二级 LLM 摘要。
+	mgr := contextmgr.New()
+	mgr.AppendUser("整理长日志")
+	// 塞入 1 条刚好 >2000 字符的工具回执 + 若干条短助手消息，使微压缩后仅释放一小部分
+	mgr.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "c1", Function: llm.FunctionCall{Name: "bash"}}}})
+	_ = mgr.AppendToolResult("c1", "bash", "首部"+strings.Repeat("日志片段。", 450)+"尾部")
+	for i := 0; i < 6; i++ {
+		mgr.Append(&llm.Message{Role: llm.RoleAssistant, Content: fmt.Sprintf("第%d轮分析：%s", i, strings.Repeat("短消息累积内容。", 40))})
+	}
+	reg := tool.NewRegistry()
+	for _, tl := range contextmgr.Tools(mgr) {
+		_ = reg.Register(tl)
+	}
+	summarizeCalls := 0
+	client := newFakeClient(func(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		if len(req.Messages) > 0 && req.Messages[0].Content == SummarizeSystemPrompt {
+			summarizeCalls++
+			return &llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, Content: "阶段摘要"}}, nil
+		}
+		return &llm.ChatResponse{Message: submit("done")}, nil
+	})
+	ag := New(client, reg, mgr, Options{
+		SystemPrompt:          "sys",
+		AutoCompactKeepRecent: 1,
+	})
+	// 计算微压缩后的总估算，将阈值设在微压缩后估算的 ~105%（使微压缩后仍 >= 75% 低水位，而微压缩前 >= 阈值）
+	preCopy := mgr.CloneInherited()
+	preTokens := contextmgr.EstimateTokens(preCopy.Messages())
+	preCopy.MicroCompact(1, true)
+	postTokens := contextmgr.EstimateTokens(preCopy.Messages())
+	staticSys := ag.staticSystemPrompt(true, false, nil)
+	overhead := turnOverhead(staticSys, "", ag.turnSpecs(false, false, true, nil), nil)
+	if preTokens <= postTokens {
+		t.Fatalf("expected MicroCompact to save tokens: pre=%d post=%d", preTokens, postTokens)
+	}
+	// 让 threshold 恰好落在 (postTokens+overhead, preTokens+overhead) 且 postTokens+overhead >= threshold*75/100
+	threshold := postTokens + overhead + (preTokens-postTokens)/3
+	if postTokens+overhead < threshold*75/100 {
+		threshold = (postTokens+overhead)*100/90
+	}
+	ag.opts.AutoCompactTokens = threshold
+
+	if _, err := ag.Run(context.Background(), "继续"); err != nil {
+		t.Fatal(err)
+	}
+	if summarizeCalls != 1 {
+		t.Fatalf("微压缩后仍高于 75%% 低水位时应继续触发二级摘要，summarizeCalls=%d", summarizeCalls)
 	}
 }
 

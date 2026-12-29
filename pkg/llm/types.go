@@ -2,6 +2,7 @@ package llm
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 )
 
@@ -15,14 +16,25 @@ const (
 	RoleTool      Role = "tool"
 )
 
+// ImagePart 表示附带在消息或工具结果中的图片，用于多模态模型输入。
+type ImagePart struct {
+	Label    string `json:"label,omitempty"`
+	MimeType string `json:"mime_type,omitempty"`
+	DataURL  string `json:"data_url,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+	Width    int    `json:"width,omitempty"`
+	Height   int    `json:"height,omitempty"`
+}
+
 // Message 是 Releaf 内部统一的对话消息结构，字段语义与 OpenAI Chat Completions 对齐。
 type Message struct {
-	Role             Role       `json:"role"`
-	Content          string     `json:"content,omitempty"`
-	ReasoningContent string     `json:"reasoning_content,omitempty"`
-	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID       string     `json:"tool_call_id,omitempty"`
-	Name             string     `json:"name,omitempty"`
+	Role             Role        `json:"role"`
+	Content          string      `json:"content,omitempty"`
+	Images           []ImagePart `json:"images,omitempty"`
+	ReasoningContent string      `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall  `json:"tool_calls,omitempty"`
+	ToolCallID       string      `json:"tool_call_id,omitempty"`
+	Name             string      `json:"name,omitempty"`
 }
 
 // ToolCall 表示模型发起的一次工具调用。
@@ -82,6 +94,9 @@ func (m *Message) Clone() *Message {
 		return nil
 	}
 	cp := *m
+	if len(m.Images) > 0 {
+		cp.Images = slices.Clone(m.Images)
+	}
 	if len(m.ToolCalls) > 0 {
 		cp.ToolCalls = make([]ToolCall, len(m.ToolCalls))
 		copy(cp.ToolCalls, m.ToolCalls)

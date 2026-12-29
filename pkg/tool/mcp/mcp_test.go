@@ -2,9 +2,14 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"os"
 	"strings"
@@ -249,5 +254,91 @@ func TestCallToolPreservesLargeIntegerID(t *testing.T) {
 	got := res.Text()
 	if !strings.Contains(got, exactID) || strings.Contains(got, "9007199254740992") {
 		t.Fatalf("CallTool 篡改了大整数 ID: got=%s", got)
+	}
+}
+
+func TestMCPImageContentBlockToToolResult(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 120, 80))
+	img.SetRGBA(10, 10, color.RGBA{R: 255, G: 0, B: 0, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	res := (&CallToolResult{
+		Content: []ContentItem{
+			{Type: "text", Text: "飞书文档配图"},
+			{Type: "image", Name: "fig1.png", MimeType: "image/png", Data: base64.StdEncoding.EncodeToString(buf.Bytes())},
+		},
+	}).ToToolResult()
+	if res.IsError || len(res.Images) != 1 {
+		t.Fatalf("unexpected tool result: %+v", res)
+	}
+	if res.Images[0].Width != 120 || res.Images[0].Height != 80 || !strings.HasPrefix(res.Images[0].DataURL, "data:image/png;base64,") {
+		t.Fatalf("unexpected image part: %+v", res.Images[0])
+	}
+	if !strings.Contains(res.Content, "飞书文档配图") || !strings.Contains(res.Content, "fig1.png") {
+		t.Fatalf("unexpected content: %s", res.Content)
+	}
+}
+
+func TestMCPLazyRestartAfterProcessCrashAndRateLimit(t *testing.T) {
+	ctx := context.Background()
+	client, err := Start(ctx, ServerConfig{
+		Name:    "fake",
+		Command: os.Args[0],
+		Args:    []string{"-test.run=^TestMCPHelperProcess$"},
+		Env:     []string{"MCP_HELPER=1"},
+	})
+	if err != nil {
+		t.Fatalf("Start error: %v", err)
+	}
+	defer client.Close()
+	client.restartMinInterval = 500 * time.Millisecond
+
+	res, err := client.CallTool(ctx, "echo", json.RawMessage(`{"text":"before"}`))
+	if err != nil || res.Text() != "echo:before" {
+		t.Fatalf("before crash: res=%+v err=%v", res, err)
+	}
+
+	// 模拟 MCP 子进程意外崩溃退出。
+	if err := client.cmd.Process.Kill(); err != nil {
+		t.Fatalf("kill child: %v", err)
+	}
+	select {
+	case <-client.closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待子进程断开超时")
+	}
+
+	// 下一次调用应自动懒重启并成功返回。
+	res, err = client.CallTool(ctx, "echo", json.RawMessage(`{"text":"after"}`))
+	if err != nil || res.Text() != "echo:after" {
+		t.Fatalf("after lazy restart: res=%+v err=%v", res, err)
+	}
+	if client.restarts != 1 {
+		t.Fatalf("expected restarts=1, got %d", client.restarts)
+	}
+
+	// 在限频窗口内再次崩溃，应拒绝高频重启以防崩溃风暴。
+	cur := client.current()
+	if err := cur.cmd.Process.Kill(); err != nil {
+		t.Fatalf("kill restarted child: %v", err)
+	}
+	select {
+	case <-cur.closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待第二次子进程断开超时")
+	}
+	if _, err := client.CallTool(ctx, "echo", json.RawMessage(`{"text":"storm"}`)); err == nil || !strings.Contains(err.Error(), "暂不频繁重启") {
+		t.Fatalf("限频期内应阻止频繁重启: err=%v", err)
+	}
+
+	// 显式 Close 后不再重启。
+	if err := client.Close(); err != nil {
+		t.Fatalf("Close error: %v", err)
+	}
+	time.Sleep(550 * time.Millisecond)
+	if _, err := client.CallTool(ctx, "echo", json.RawMessage(`{"text":"closed"}`)); err == nil {
+		t.Fatal("显式 Close 后不应再懒重启")
 	}
 }

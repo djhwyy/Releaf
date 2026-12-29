@@ -35,6 +35,7 @@ const (
 
 // Event 是 agent 运行过程中向外发布的事件，可直接序列化为 JSONL 作为会话轨迹。
 type Event struct {
+	Model           string       `json:"model,omitempty"`
 	JobID           string       `json:"job_id,omitempty"`
 	Task            *TaskState   `json:"task,omitempty"`
 	Type            string       `json:"type"`

@@ -227,3 +227,42 @@ func TestResponsesNonStreamRejectsIncomplete(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestResponsesMultimodalFunctionCallOutput(t *testing.T) {
+	var capturedInput []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Input []map[string]any `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		capturedInput = body.Input
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"r1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"seen"}]}]}`))
+	}))
+	defer srv.Close()
+
+	client := NewOpenAIClient(OpenAIConfig{BaseURL: srv.URL + "/v1", Model: "gpt-test", WireAPI: "responses"})
+	_, err := client.Chat(context.Background(), &ChatRequest{
+		Messages: []Message{
+			{Role: RoleUser, Content: "看图"},
+			{Role: RoleAssistant, ToolCalls: []ToolCall{{ID: "c1", Type: "function", Function: FunctionCall{Name: "view_image", Arguments: `{"path":"a.png"}`}}}},
+			{Role: RoleTool, ToolCallID: "c1", Name: "view_image", Content: "已加载图片 a.png", Images: []ImagePart{{DataURL: "data:image/png;base64,CCC", Detail: "original"}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(capturedInput) != 3 || capturedInput[2]["type"] != "function_call_output" {
+		t.Fatalf("unexpected input: %+v", capturedInput)
+	}
+	outArr, ok := capturedInput[2]["output"].([]any)
+	if !ok || len(outArr) != 2 {
+		t.Fatalf("function_call_output.output should be array with text+image: %+v", capturedInput[2]["output"])
+	}
+	imgObj, ok := outArr[1].(map[string]any)
+	if !ok || imgObj["type"] != "input_image" || imgObj["image_url"] != "data:image/png;base64,CCC" || imgObj["detail"] != "original" {
+		t.Fatalf("unexpected input_image part: %+v", outArr[1])
+	}
+}

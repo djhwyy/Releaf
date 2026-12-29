@@ -18,7 +18,25 @@ func (m *Manager) Snapshot() ([]byte, error) {
 	if m.open() != 0 {
 		return nil, fmt.Errorf("工具轮尚未闭合，暂不能保存会话")
 	}
-	return json.Marshal(snapshot{2, m.records, m.active, m.versions})
+	// ReasoningContent 仅用于事件轨迹复盘、不会回传模型接口；剥离以显著减小快照体积与落盘开销。
+	compactRecords := make([]record, len(m.records))
+	for i, r := range m.records {
+		msgs := make([]*llm.Message, len(r.Messages))
+		for j, msg := range r.Messages {
+			if msg == nil {
+				continue
+			}
+			if msg.ReasoningContent != "" {
+				cp := *msg
+				cp.ReasoningContent = ""
+				msgs[j] = &cp
+			} else {
+				msgs[j] = msg
+			}
+		}
+		compactRecords[i] = record{Messages: msgs, Sources: r.Sources, FreshBudgets: r.FreshBudgets}
+	}
+	return json.Marshal(snapshot{2, compactRecords, m.active, m.versions})
 }
 func (m *Manager) Restore(data []byte) error {
 	var s snapshot
@@ -35,6 +53,9 @@ func (m *Manager) Restore(data []byte) error {
 		first := r.Messages[0]
 		if first.Role != llm.RoleUser && first.Role != llm.RoleAssistant || len(first.ToolCalls) != len(r.Messages)-1 {
 			return fmt.Errorf("记录 %d 角色无效或工具轮未闭合", i+1)
+		}
+		if len(r.FreshBudgets) > 0 && len(r.FreshBudgets) != len(r.Messages)-1 {
+			return fmt.Errorf("记录 %d 的首次展示预算数量无效", i+1)
 		}
 		for j, c := range first.ToolCalls {
 			msg := r.Messages[j+1]

@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -21,14 +23,17 @@ func TestReviewReservesVerdictRound(t *testing.T) {
 			round := 0
 			events := []Event{}
 			client := newFakeClient(func(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+				if len(req.Messages) > 0 && req.Messages[0].Content == SummarizeSystemPrompt {
+					return &llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, Content: "已汇总前序审查读取记录。"}}, nil
+				}
 				round++
-				if (len(req.Tools) == 0) != (round == 100) {
+				if (len(req.Tools) == 0) != (round == reviewMaxTurns) {
 					t.Fatalf("第 %d 轮工具配置不符", round)
 				}
 				call := llm.ToolCall{Type: "function", Function: llm.FunctionCall{Name: "review_read", Arguments: `{"ref":"r1"}`}}
 				msg := llm.Message{ToolCalls: []llm.ToolCall{call}}
-				if round == 100 {
-					if !strings.Contains(req.Messages[len(req.Messages)-1].Content, "第 100/100 轮") {
+				if round == reviewMaxTurns {
+					if !strings.Contains(req.Messages[len(req.Messages)-1].Content, fmt.Sprintf("第 %d/%d 轮", reviewMaxTurns, reviewMaxTurns)) {
 						t.Fatal("未提供最后一轮提示")
 					}
 					if !tc.illegalCall {
@@ -41,7 +46,7 @@ func TestReviewReservesVerdictRound(t *testing.T) {
 			a.state = &TaskState{FirstRef: 1, Objective: "读取仓库"}
 			a.ctxmgr.AppendUser(strings.Repeat("证据", 500))
 			got := a.reviewDelivery(context.Background(), 24, "尝试读取", &llm.Usage{})
-			if got.Status != task.Blocked || round != 100 {
+			if got.Status != task.Blocked || round != reviewMaxTurns {
 				t.Fatal(got, round)
 			}
 			if tc.illegalCall != strings.Contains(got.Reason, "未执行") {
@@ -63,7 +68,7 @@ func TestReviewReservesVerdictRound(t *testing.T) {
 				}
 			}
 			last := events[len(events)-1]
-			if starts != 99 || ends != 99 || last.Type != EventReviewEnd || last.Action != task.Blocked || last.Turns != 100 {
+			if starts != reviewMaxTurns-1 || ends != reviewMaxTurns-1 || last.Type != EventReviewEnd || last.Action != task.Blocked || last.Turns != reviewMaxTurns {
 				t.Fatal(starts, ends, last)
 			}
 		})
@@ -174,7 +179,7 @@ func TestIndependentReviewSeesLargeCandidateInFull(t *testing.T) {
 
 func TestIndependentReviewAllowsReadOnlySearchToolsOnly(t *testing.T) {
 	reg := tool.NewRegistry()
-	for _, name := range []string{"read_file", "list_files", "glob", "grep", "write_file", "edit_file", "bash"} {
+	for _, name := range []string{"read_file", "list_files", "glob", "grep", "view_image", "write_file", "edit_file", "bash"} {
 		if err := reg.Register(echoTool(name, nil)); err != nil {
 			t.Fatal(err)
 		}
@@ -194,7 +199,7 @@ func TestIndependentReviewAllowsReadOnlySearchToolsOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := strings.Join(reviewerTools, ",")
-	for _, want := range []string{"read_file", "list_files", "glob", "grep", "review_inspect", "review_read"} {
+	for _, want := range []string{"read_file", "list_files", "glob", "grep", "view_image", "review_inspect", "review_read"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("独立审查缺少只读工具 %s: %v", want, reviewerTools)
 		}
@@ -203,5 +208,67 @@ func TestIndependentReviewAllowsReadOnlySearchToolsOnly(t *testing.T) {
 		if strings.Contains(got, forbid) {
 			t.Fatalf("独立审查不应获得写/执行工具 %s: %v", forbid, reviewerTools)
 		}
+	}
+}
+
+func TestIndependentReviewAutoCompactsOnLongInspection(t *testing.T) {
+	reg := tool.NewRegistry()
+	bigDoc := strings.Repeat("审查核对证据正文行。", 300)
+	if err := reg.Register(tool.NewFuncTool(tool.Spec{
+		Name:        "read_file",
+		Description: "read file",
+		Parameters:  tool.ObjectSchema(map[string]any{"path": tool.StringProp("path")}),
+	}, func(_ context.Context, _ json.RawMessage) (tool.Result, error) {
+		return tool.TextResult(bigDoc), nil
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	reviewTurns := 0
+	summarizeCalls := 0
+	var compactEvents []Event
+	client := newFakeClient(func(_ context.Context, req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		sys := req.Messages[0].Content
+		if sys == SummarizeSystemPrompt {
+			summarizeCalls++
+			return &llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, Content: "已核对前序文档，结论一致。"}}, nil
+		}
+		if strings.HasPrefix(sys, reviewPrompt) {
+			reviewTurns++
+			switch reviewTurns {
+			case 1, 2:
+				return &llm.ChatResponse{Message: llm.Message{
+					Role: llm.RoleAssistant,
+					ToolCalls: []llm.ToolCall{{
+						ID:       "r" + string(rune('0'+reviewTurns)),
+						Type:     "function",
+						Function: llm.FunctionCall{Name: "read_file", Arguments: `{"path":"doc.md"}`},
+					}},
+				}}, nil
+			default:
+				if !strings.Contains(req.Messages[1].Content, "核对长文档交付") {
+					t.Fatal("自动压缩后独立审查者应仍能看到原始 objective 与 candidate")
+				}
+				return &llm.ChatResponse{Message: llm.Message{Content: `{"status":"complete","reason":"已核对全部文件"}`}}, nil
+			}
+		}
+		return &llm.ChatResponse{Message: submit("已完成交付")}, nil
+	})
+	ag := New(client, reg, nil, Options{
+		Task:                  &TaskOptions{},
+		AutoCompactTokens:     2500,
+		AutoCompactKeepRecent: 1,
+		OnEvent: func(ev Event) {
+			if ev.AgentType == independentReviewType && ev.Type == EventContextChanged {
+				compactEvents = append(compactEvents, ev)
+			}
+		},
+	})
+	res, err := ag.Run(context.Background(), "核对长文档交付")
+	if err != nil || res.Task.Status != task.Complete {
+		t.Fatalf("独立审查运行失败: res=%+v err=%v", res, err)
+	}
+	if summarizeCalls == 0 || len(compactEvents) == 0 {
+		t.Fatalf("长审查超出阈值时应触发自动压缩: summarizeCalls=%d compactEvents=%+v", summarizeCalls, compactEvents)
 	}
 }

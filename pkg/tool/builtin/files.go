@@ -119,6 +119,7 @@ func RegisterAll(r *tool.Registry, workdir string) error {
 		newListFilesTool(w),
 		newGlobTool(w),
 		newGrepTool(w),
+		newViewImageTool(w),
 		newBashTool(w),
 	}
 	for _, t := range tools {

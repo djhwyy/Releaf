@@ -25,7 +25,11 @@ func TestDefaultSystemPromptSections(t *testing.T) {
 		"load_skill",
 		"glob",
 		"grep",
+		"view_image",
 		"AGENTS.md",
+		"GIT_TERMINAL_PROMPT=0",
+		"git credential",
+		"历史任务产物",
 	} {
 		if !strings.Contains(prompt, section) {
 			t.Fatalf("系统提示词缺少 %q", section)

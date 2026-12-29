@@ -14,7 +14,9 @@ api_key_env = "OPENAI_API_KEY"  # 填环境变量名，不填密钥值
 
 # 可选：取消需要的行前面的注释。省略整个 [agent] 表即可使用内置默认值。
 # [agent]
-# max_turns = 50
+# max_turns = 1000
+# subagent_max_turns = 1000        # 单个子 Agent 的最大轮数上限（省略时取 min(max_turns, 1000)）
+# subagent_reasoning_effort = "medium"  # 可选：为子 Agent 单独指定较低思考强度以提速
 # stream = true
 # auto_compact_tokens = 100000     # 自动压缩的估算 token 阈值；负数关闭，仍可主动编辑
 # auto_compact_keep_recent = 4     # 自动压缩时保留最近的消息，工具调用与回执不拆组

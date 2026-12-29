@@ -108,7 +108,7 @@ func (m *Manager) Retrieve(ctx context.Context, task, hint string, seed []prefer
 		return nil, err
 	}
 	id := fmt.Sprintf("memory_retriever-%d", m.seq.Add(1))
-	child := agent.New(m.client, reg, nil, agent.Options{SystemPrompt: memoryType.SystemPrompt, Worker: true, MaxTurns: 4, AutoCompactTokens: -1, OnEvent: func(ev agent.Event) {
+	child := agent.New(m.client, reg, nil, agent.Options{SystemPrompt: memoryType.SystemPrompt, Worker: true, MaxTurns: agent.DefaultMaxTurns, AutoCompactTokens: -1, OnEvent: func(ev agent.Event) {
 		if m.onEvent != nil {
 			m.eventMu.Lock()
 			defer m.eventMu.Unlock()

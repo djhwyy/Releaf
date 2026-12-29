@@ -377,3 +377,49 @@ func TestStreamOptionsIncludeUsageAndFallback(t *testing.T) {
 		t.Fatalf("unexpected stream_options sequence: %v", sawIncludeUsage)
 	}
 }
+
+func TestChatCompletionsMultimodalToolAndUserImages(t *testing.T) {
+	var captured []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []map[string]any `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		captured = body.Messages
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"seen"},"finish_reason":"stop"}]}`)
+	}))
+	defer srv.Close()
+
+	client := NewOpenAIClient(OpenAIConfig{BaseURL: srv.URL, Model: "m"})
+	_, err := client.Chat(context.Background(), &ChatRequest{
+		Messages: []Message{
+			{Role: RoleUser, Content: "看这张用户图", Images: []ImagePart{{DataURL: "data:image/png;base64,AAA", Detail: "high"}}},
+			{Role: RoleAssistant, ToolCalls: []ToolCall{{ID: "c1", Type: "function", Function: FunctionCall{Name: "view_image", Arguments: `{"path":"a.png"}`}}}},
+			{Role: RoleTool, ToolCallID: "c1", Name: "view_image", Content: "已加载图片 a.png", Images: []ImagePart{{DataURL: "data:image/png;base64,BBB", Detail: "auto"}}},
+			{Role: RoleUser, Content: "[运行时上下文]"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 期望：user(多模态) -> assistant(tool_calls) -> tool(纯文本回执) -> 伴随 user(工具图片) -> user(运行时上下文)
+	if len(captured) != 5 {
+		t.Fatalf("captured len = %d: %+v", len(captured), captured)
+	}
+	if _, ok := captured[0]["content"].([]any); !ok {
+		t.Fatalf("user multimodal message should use array content: %+v", captured[0])
+	}
+	if toolStr, ok := captured[2]["content"].(string); !ok || toolStr != "已加载图片 a.png" {
+		t.Fatalf("tool message content must stay string in chat_completions: %+v", captured[2])
+	}
+	if captured[3]["role"] != "user" {
+		t.Fatalf("companion image message must be user role: %+v", captured[3])
+	}
+	parts, ok := captured[3]["content"].([]any)
+	if !ok || len(parts) != 2 {
+		t.Fatalf("companion image parts = %+v", captured[3]["content"])
+	}
+}

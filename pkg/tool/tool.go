@@ -3,6 +3,8 @@ package tool
 import (
 	"context"
 	"encoding/json"
+
+	"github.com/djhwyy/Releaf/pkg/llm"
 )
 
 // Spec 是工具的元信息与参数 JSON Schema。
@@ -14,8 +16,9 @@ type Spec struct {
 
 // Result 是工具执行结果，Content 会作为 tool 消息回传给模型。
 type Result struct {
-	Content string `json:"content"`
-	IsError bool   `json:"is_error,omitempty"`
+	Content string          `json:"content"`
+	Images  []llm.ImagePart `json:"images,omitempty"`
+	IsError bool            `json:"is_error,omitempty"`
 }
 
 // Tool 是 Releaf 可接入的最小工具接口。

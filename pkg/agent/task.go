@@ -36,7 +36,7 @@ func (a *Agent) Snapshot() ([]byte, error) {
 	if a.tools != nil {
 		loadedTools = a.tools.LoadedDeferred()
 	}
-	if err != nil || (a.state == nil && len(jobs) == 0 && len(loadedTools) == 0) {
+	if err != nil || (a.state == nil && a.plan == nil && len(jobs) == 0 && len(loadedTools) == 0) {
 		return data, err
 	}
 	var fields map[string]json.RawMessage
@@ -45,6 +45,12 @@ func (a *Agent) Snapshot() ([]byte, error) {
 	}
 	if a.state != nil {
 		fields["task_state"], err = json.Marshal(a.state)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if a.plan != nil {
+		fields["plan"], err = json.Marshal(a.plan)
 		if err != nil {
 			return nil, err
 		}
@@ -66,6 +72,7 @@ func (a *Agent) Snapshot() ([]byte, error) {
 func (a *Agent) Restore(data []byte) error {
 	var extra struct {
 		Task        *TaskState  `json:"task_state"`
+		Plan        *PlanState  `json:"plan"`
 		Jobs        []jobRecord `json:"jobs"`
 		LoadedTools []string    `json:"loaded_tools"`
 	}
@@ -79,6 +86,7 @@ func (a *Agent) Restore(data []byte) error {
 		return err
 	}
 	a.state = extra.Task
+	a.plan = extra.Plan
 	a.jobs.restore(extra.Jobs)
 	if len(extra.LoadedTools) > 0 && a.tools != nil {
 		a.tools.LoadDeferred(extra.LoadedTools)

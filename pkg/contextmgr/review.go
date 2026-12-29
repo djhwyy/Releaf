@@ -65,7 +65,7 @@ func (m *Manager) ReviewTools(first int) []tool.Tool {
 			}
 			return b.String(), nil
 		}),
-		bind(tool.Spec{Name: "review_read", Description: "按引用分页读取本任务工作记录或归档原文，保留消息角色；result 指定组内工具结果。", Parameters: tool.ObjectSchema(map[string]any{"ref": tool.StringProp("记录引用，如 r12"), "result": tool.IntProp("组内工具结果序号，从 1 开始"), "offset": tool.IntProp("字符偏移"), "limit": tool.IntProp("字符数，最大 4000")}, "ref")}, func(a readArgs) (string, error) {
+		bind(tool.Spec{Name: "review_read", Description: "按引用分页读取本任务工作记录或归档原文，保留消息角色；result 指定组内工具结果。", Parameters: tool.ObjectSchema(map[string]any{"ref": tool.StringProp("记录引用，如 r12"), "result": tool.IntProp("组内工具结果序号，从 1 开始"), "offset": tool.IntProp("字符偏移"), "limit": tool.IntProp("字符数，默认 4000，最大 16000")}, "ref")}, func(a readArgs) (string, error) {
 			if int(a.Ref) < first {
 				return "", fmt.Errorf("引用不属于本次任务")
 			}

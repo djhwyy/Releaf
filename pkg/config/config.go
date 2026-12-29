@@ -132,15 +132,17 @@ func (p Provider) APIKeyEnvName() string {
 
 // AgentConfig 是 [agent] 表。
 type AgentConfig struct {
-	Workdir               string `toml:"workdir"`
-	MaxTurns              *int   `toml:"max_turns"`
-	AutoCompactTokens     *int   `toml:"auto_compact_tokens"`
-	AutoCompactKeepRecent *int   `toml:"auto_compact_keep_recent"`
-	Stream                *bool  `toml:"stream"`
-	SystemPrompt          string `toml:"system_prompt"`
-	SkillsDir             string `toml:"skills_dir"`
-	Session               string `toml:"session"`
-	SessionDir            string `toml:"session_dir"`
+	Workdir                 string `toml:"workdir"`
+	MaxTurns                *int   `toml:"max_turns"`
+	SubagentMaxTurns        *int   `toml:"subagent_max_turns"`
+	SubagentReasoningEffort string `toml:"subagent_reasoning_effort"`
+	AutoCompactTokens       *int   `toml:"auto_compact_tokens"`
+	AutoCompactKeepRecent   *int   `toml:"auto_compact_keep_recent"`
+	Stream                  *bool  `toml:"stream"`
+	SystemPrompt            string `toml:"system_prompt"`
+	SkillsDir               string `toml:"skills_dir"`
+	Session                 string `toml:"session"`
+	SessionDir              string `toml:"session_dir"`
 }
 
 // MCPServer 是 [mcp_servers.<name>] 表。
@@ -338,6 +340,9 @@ func (f *File) Validate() error {
 	}
 	if f.Agent.MaxTurns != nil && *f.Agent.MaxTurns <= 0 {
 		return fmt.Errorf("agent.max_turns 必须为正整数")
+	}
+	if f.Agent.SubagentMaxTurns != nil && *f.Agent.SubagentMaxTurns <= 0 {
+		return fmt.Errorf("agent.subagent_max_turns 必须为正整数")
 	}
 	if f.Agent.AutoCompactKeepRecent != nil && *f.Agent.AutoCompactKeepRecent <= 0 {
 		return fmt.Errorf("agent.auto_compact_keep_recent 必须为正整数")

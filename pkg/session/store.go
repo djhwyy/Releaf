@@ -15,8 +15,9 @@ import (
 
 // Store 把会话事件与上下文快照保存到本地目录。
 type Store struct {
-	dir string
-	mu  sync.Mutex
+	dir        string
+	mu         sync.Mutex
+	eventFiles map[string]*os.File
 }
 
 // Open 打开或创建会话存储目录。
@@ -27,7 +28,21 @@ func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	return &Store{dir: dir}, nil
+	return &Store{dir: dir, eventFiles: make(map[string]*os.File)}, nil
+}
+
+// Close 关闭已缓存的事件流文件句柄。
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var firstErr error
+	for id, f := range s.eventFiles {
+		if err := f.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		delete(s.eventFiles, id)
+	}
+	return firstErr
 }
 
 // ValidateID ensures an ID names a single workspace and store entry.
@@ -70,12 +85,22 @@ func (s *Store) AppendEvent(id string, event any) error {
 	data = append(data, '\n')
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, err := os.OpenFile(s.eventPath(id), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return err
+	f := s.eventFiles[id]
+	if f == nil {
+		f, err = os.OpenFile(s.eventPath(id), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return err
+		}
+		if s.eventFiles == nil {
+			s.eventFiles = make(map[string]*os.File)
+		}
+		s.eventFiles[id] = f
 	}
-	defer f.Close()
 	_, err = f.Write(data)
+	if err != nil {
+		_ = f.Close()
+		delete(s.eventFiles, id)
+	}
 	return err
 }
 

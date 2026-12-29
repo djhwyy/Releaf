@@ -129,19 +129,51 @@ func (c *OpenAIClient) buildResponsesPayload(req *ChatRequest, stream bool) ([]b
 				})
 			}
 		case RoleTool:
+			var output any = m.Content
+			if len(m.Images) > 0 {
+				parts := make([]any, 0, 1+len(m.Images))
+				if m.Content != "" {
+					parts = append(parts, map[string]any{"type": "input_text", "text": m.Content})
+				}
+				for _, img := range m.Images {
+					if img.DataURL == "" {
+						continue
+					}
+					item := map[string]any{"type": "input_image", "image_url": img.DataURL}
+					if img.Detail != "" {
+						item["detail"] = img.Detail
+					}
+					parts = append(parts, item)
+				}
+				if len(parts) > 0 {
+					output = parts
+				}
+			}
 			input = append(input, map[string]any{
 				"type":    "function_call_output",
 				"call_id": m.ToolCallID,
-				"output":  m.Content,
+				"output":  output,
 			})
 		default:
-			if m.Content != "" {
+			if m.Content != "" || len(m.Images) > 0 {
+				parts := make([]any, 0, 1+len(m.Images))
+				if m.Content != "" {
+					parts = append(parts, map[string]any{"type": "input_text", "text": m.Content})
+				}
+				for _, img := range m.Images {
+					if img.DataURL == "" {
+						continue
+					}
+					item := map[string]any{"type": "input_image", "image_url": img.DataURL}
+					if img.Detail != "" {
+						item["detail"] = img.Detail
+					}
+					parts = append(parts, item)
+				}
 				input = append(input, map[string]any{
-					"type": "message",
-					"role": "user",
-					"content": []map[string]any{
-						{"type": "input_text", "text": m.Content},
-					},
+					"type":    "message",
+					"role":    "user",
+					"content": parts,
 				})
 			}
 		}

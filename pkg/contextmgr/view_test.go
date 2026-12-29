@@ -73,7 +73,7 @@ func TestInvalidEditAndSnapshotAreAtomic(t *testing.T) {
 	m.AppendUser("原话")
 	assistant(m, "记录")
 	before, _ := m.Snapshot()
-	for _, e := range []Edit{{Exclude: []int{2, 1}}, {Include: []int{20}}, {Include: []int{2}, Exclude: []int{2}}, {Restore: 1}, {Base: "missing"}} {
+	for _, e := range []Edit{{Exclude: []int{1}}, {Include: []int{20}}, {Include: []int{2}, Exclude: []int{2}}, {Restore: 1}, {Base: "missing"}} {
 		if _, err := m.Edit(e); err == nil {
 			t.Fatalf("非法编辑被接受: %+v", e)
 		}
@@ -149,11 +149,12 @@ func TestSearchCursorAndUnicodePages(t *testing.T) {
 func TestInheritanceDuringBatchAndInterruptedSnapshot(t *testing.T) {
 	m := New()
 	m.AppendUser("父任务")
+	assistant(m, "旧方向假设")
 	m.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
 		{ID: "edit", Function: llm.FunctionCall{Name: "context_edit"}},
 		{ID: "child", Function: llm.FunctionCall{Name: "delegate_task"}},
 	}})
-	edit(t, m, Edit{Summary: "新的方向"})
+	edit(t, m, Edit{Exclude: []int{2}, Summary: "新的方向"})
 	if err := m.AppendToolResult("wrong", "context_edit", "错配"); err == nil {
 		t.Fatal("接受了错配结果")
 	}
@@ -183,6 +184,39 @@ func TestInheritanceDuringBatchAndInterruptedSnapshot(t *testing.T) {
 	msgs := restored.Messages()
 	if result, summary := msgs[len(msgs)-2], msgs[len(msgs)-1]; result.ToolCallID != "child" || !strings.Contains(result.Content, "中断") || summary.Content != "[工作摘要]\n新的方向" {
 		t.Fatal(msgs)
+	}
+}
+
+func TestEditRejectsSummaryOnlyWithoutViewChange(t *testing.T) {
+	m := New()
+	m.AppendUser("分析项目")
+	assistant(m, "初步探索记录")
+	beforeVersions := len(m.versions)
+	beforeRecords := len(m.records)
+
+	if _, err := m.Edit(Edit{Summary: "纯进度笔记"}); err == nil || !strings.Contains(err.Error(), "update_plan") {
+		t.Fatalf("仅传 summary 且无视图变动时应拒绝: err=%v", err)
+	}
+	if _, err := m.Edit(Edit{Exclude: []int{1}, Summary: "只排除受保护用户原话"}); err == nil || !strings.Contains(err.Error(), "受保护的用户原话") {
+		t.Fatalf("exclude 全部被跳过导致 0 变动时应拒绝: err=%v", err)
+	}
+	if len(m.versions) != beforeVersions || len(m.records) != beforeRecords {
+		t.Fatalf("被拒绝的空编辑不应写入摘要或版本栈: versions=%d records=%d", len(m.versions), len(m.records))
+	}
+	// 配合实际移出或 base=fresh 时应正常生效。
+	mut, err := m.Edit(Edit{Base: "fresh", Summary: "清理旧探索后的结论"})
+	if err != nil || mut.Version != 1 {
+		t.Fatalf("带 base=fresh 的编辑应成功: mut=%+v err=%v", mut, err)
+	}
+	// include / unpin / restore 仍不受瘦身限制，可正常执行。
+	if _, err := m.Edit(Edit{Include: []int{2}}); err != nil {
+		t.Fatalf("include 应允许执行: %v", err)
+	}
+	if _, err := m.Edit(Edit{Unpin: []int{2}}); err != nil {
+		t.Fatalf("unpin 应允许执行: %v", err)
+	}
+	if _, err := m.Edit(Edit{Restore: 1}); err != nil {
+		t.Fatalf("restore 应允许执行: %v", err)
 	}
 }
 
@@ -493,5 +527,60 @@ func TestAutoCompactRespectsMaxSummaryCharsWithoutDroppingUnseenRecords(t *testi
 	}
 	if !strings.Contains(FormatTranscript(m2.Messages()), "后续不可丢失的记录") {
 		t.Fatal("未被送审的 r3 不应被移出")
+	}
+}
+
+func TestReadOffsetOutOfRangeIncludesSiblingHints(t *testing.T) {
+	m := New()
+	m.AppendUser("核对结果")
+	m.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+		{ID: "c1", Function: llm.FunctionCall{Name: "write_file"}},
+		{ID: "c2", Function: llm.FunctionCall{Name: "afs_cat"}},
+	}})
+	_ = m.AppendToolResult("c1", "write_file", "已写入 note.md（26 字节）")
+	_ = m.AppendToolResult("c2", "afs_cat", strings.Repeat("长内容", 500))
+
+	slot := 1
+	_, err := m.read(readArgs{Ref: 2, Result: &slot, Offset: 256, Limit: 4000})
+	if err == nil {
+		t.Fatal("expected out-of-range error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "write_file") || !strings.Contains(msg, "offset=256") || !strings.Contains(msg, "result=2（afs_cat，共 1500 字符）") {
+		t.Fatalf("越界报错应提示实际长度与同组其他结果: %s", msg)
+	}
+}
+
+func TestEditExcludeAutoSkipsProtectedAndAbsentAndStripsReasoningInSnapshot(t *testing.T) {
+	m := New()
+	m.AppendUser("最初目标")
+	m.Append(&llm.Message{Role: llm.RoleAssistant, Content: "早期探索", ReasoningContent: "一大段不会回传的内部思考"})
+	m.AppendUser("中途纠正")
+	assistant(m, "需要清理的记录")
+
+	// 先移出 r2
+	edit(t, m, Edit{Exclude: []int{2}})
+
+	// 再批量 exclude：混入受保护的 r1、r3 和已移出的 r2，以及有效的 r4
+	reg := tool.NewRegistry()
+	for _, tl := range Tools(m) {
+		_ = reg.Register(tl)
+	}
+	res := reg.Execute(context.Background(), "context_edit", []byte(`{"exclude":["r1","r2","r3","r4"],"summary":"已收口"}`))
+	if res.IsError {
+		t.Fatalf("混入受保护/已移出记录时应自动跳过并完成有效移出: %+v", res)
+	}
+	for _, want := range []string{"已跳过受保护的用户原话（2）：r1、r3", "已跳过不在当前视图中的记录（1）：r2", "移出（1）：r4"} {
+		if !strings.Contains(res.Content, want) {
+			t.Fatalf("回执缺少 %q:\n%s", want, res.Content)
+		}
+	}
+	// 快照应剥离 ReasoningContent 以防 .state.json 膨胀
+	snap, err := m.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(snap), "一大段不会回传的内部思考") {
+		t.Fatal("Snapshot 不应保存不会回传的 reasoning_content")
 	}
 }

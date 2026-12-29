@@ -266,13 +266,60 @@ func (c *OpenAIClient) buildPayload(req *ChatRequest, stream bool) ([]byte, erro
 		return nil, errors.New("ChatRequest.Messages 不能为空")
 	}
 	wireMsgs := make([]wireMessage, 0, len(req.Messages))
+	var pendingToolImages []ImagePart
+	flushToolImages := func() {
+		if len(pendingToolImages) == 0 {
+			return
+		}
+		parts := make([]any, 0, 1+len(pendingToolImages))
+		parts = append(parts, map[string]any{"type": "text", "text": "[工具返回的图片内容，请结合上方工具回执查看]"})
+		for _, img := range pendingToolImages {
+			if img.DataURL == "" {
+				continue
+			}
+			imgObj := map[string]any{"url": img.DataURL}
+			if img.Detail != "" {
+				imgObj["detail"] = img.Detail
+			}
+			parts = append(parts, map[string]any{"type": "image_url", "image_url": imgObj})
+		}
+		if len(parts) > 1 {
+			wireMsgs = append(wireMsgs, wireMessage{Role: string(RoleUser), Content: parts})
+		}
+		pendingToolImages = nil
+	}
 	for _, m := range req.Messages {
+		if m.Role != RoleTool {
+			flushToolImages()
+		}
 		// ReasoningContent 仅用于 Releaf 内部展示与归档，不回传给模型接口。
 		wm := wireMessage{
 			Role:       string(m.Role),
 			Content:    m.Content,
 			ToolCallID: m.ToolCallID,
 			Name:       m.Name,
+		}
+		if m.Role == RoleUser && len(m.Images) > 0 {
+			parts := make([]any, 0, 1+len(m.Images))
+			if m.Content != "" {
+				parts = append(parts, map[string]any{"type": "text", "text": m.Content})
+			}
+			for _, img := range m.Images {
+				if img.DataURL == "" {
+					continue
+				}
+				imgObj := map[string]any{"url": img.DataURL}
+				if img.Detail != "" {
+					imgObj["detail"] = img.Detail
+				}
+				parts = append(parts, map[string]any{"type": "image_url", "image_url": imgObj})
+			}
+			if len(parts) > 0 {
+				wm.Content = parts
+			}
+		} else if m.Role == RoleTool && len(m.Images) > 0 {
+			// Chat Completions 的 tool 消息只支持纯文本；攒到整批 tool 回执后附带一条伴随 user 图片消息。
+			pendingToolImages = append(pendingToolImages, m.Images...)
 		}
 		if len(m.ToolCalls) > 0 {
 			wm.ToolCalls = make([]wireToolCall, 0, len(m.ToolCalls))
@@ -293,6 +340,7 @@ func (c *OpenAIClient) buildPayload(req *ChatRequest, stream bool) ([]byte, erro
 		}
 		wireMsgs = append(wireMsgs, wm)
 	}
+	flushToolImages()
 
 	payload := wireRequest{
 		Model:           c.cfg.Model,
@@ -576,7 +624,7 @@ type wireStreamOptions struct {
 
 type wireMessage struct {
 	Role       string         `json:"role"`
-	Content    string         `json:"content"`
+	Content    any            `json:"content"`
 	ToolCalls  []wireToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string         `json:"tool_call_id,omitempty"`
 	Name       string         `json:"name,omitempty"`

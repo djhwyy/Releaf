@@ -65,7 +65,13 @@ func RegisterTools(r *tool.Registry, set *Set) error {
 		}
 		set.markLoaded(sk.Name)
 		var b strings.Builder
-		fmt.Fprintf(&b, "[已加载 Skill: %s]\n描述: %s\n---\n%s", sk.Name, sk.Description, sk.Body)
+		fmt.Fprintf(&b, "[已加载 Skill: %s]\n描述: %s\n技能目录: %s\n---\n%s", sk.Name, sk.Description, sk.Dir, sk.Body)
+		if resources := sk.ListResources(); len(resources) > 0 {
+			fmt.Fprintf(&b, "\n\n[技能目录附带资源（参考文档请用 load_skill(name=%q, resource=\"相对路径\") 读取；需用 bash 执行附带脚本时请直接拼接上方技能目录路径，不要用 ls/find 探测技能目录）]\n", sk.Name)
+			for _, res := range resources {
+				fmt.Fprintf(&b, "- %s\n", res)
+			}
+		}
 		return tool.TextResult(b.String()), nil
 	})
 

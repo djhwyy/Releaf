@@ -85,6 +85,12 @@ func (m *Manager) editTool(a editArgs) (string, error) {
 	if len(e.Unpin) > 0 {
 		writeList("取消固定", e.Unpin)
 	}
+	if len(mut.SkippedProtected) > 0 {
+		fmt.Fprintf(&b, "已跳过受保护的用户原话（%d）：%s\n", len(mut.SkippedProtected), formatRefList(mut.SkippedProtected))
+	}
+	if len(mut.SkippedAbsent) > 0 {
+		fmt.Fprintf(&b, "已跳过不在当前视图中的记录（%d）：%s\n", len(mut.SkippedAbsent), formatRefList(mut.SkippedAbsent))
+	}
 	if len(next.records) > oldCount {
 		if a.Preview {
 			fmt.Fprintf(&b, "拟新增助手摘要：%s\n", short(a.Summary, 64))

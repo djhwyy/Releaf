@@ -292,4 +292,16 @@ func TestSkillReadResourceRejectsSymlinkEscape(t *testing.T) {
 	if content, err := sk.ReadResource("references/escape.md"); err == nil || strings.Contains(content, "TOP_SECRET") {
 		t.Fatalf("ReadResource 应拒绝指向技能目录外的软链接: content=%q err=%v", content, err)
 	}
+	// ListResources 应列出目录内的普通资源并跳过越界软链接
+	if err := os.WriteFile(filepath.Join(skillDir, "references", "guide.md"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reg := tool.NewRegistry()
+	if err := RegisterTools(reg, set); err != nil {
+		t.Fatal(err)
+	}
+	res := reg.Execute(context.Background(), "load_skill", []byte(`{"name":"alpha"}`))
+	if res.IsError || !strings.Contains(res.Content, "技能目录: "+sk.Dir) || !strings.Contains(res.Content, "references/guide.md") || strings.Contains(res.Content, "escape.md") {
+		t.Fatalf("load_skill 应返回技能目录绝对路径、列出合法附带资源并跳过越界软链接: %+v", res)
+	}
 }

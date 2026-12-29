@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -236,6 +237,52 @@ func (s *Skill) ReadResource(rel string) (string, error) {
 	return string(data), nil
 }
 
+// ListResources 返回技能目录内可供 load_skill(name, resource) 读取的相对文件路径（跳过 SKILL.md、隐藏项及越界软链接）。
+func (s *Skill) ListResources() []string {
+	if s == nil || s.Dir == "" {
+		return nil
+	}
+	root, err := os.OpenRoot(s.Dir)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	const maxResources = 50
+	var out []string
+	_ = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || p == "." {
+			return nil
+		}
+		name := d.Name()
+		if strings.HasPrefix(name, ".") {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if p == skillFileName {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if _, statErr := root.Stat(p); statErr != nil {
+				if d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if len(out) >= maxResources {
+			return fs.SkipAll
+		}
+		out = append(out, p)
+		return nil
+	})
+	sort.Strings(out)
+	return out
+}
 func validateName(name string) error {
 	if name == "" {
 		return fmt.Errorf("名称不能为空")

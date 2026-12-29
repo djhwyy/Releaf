@@ -15,12 +15,14 @@ import (
 const Guidance = `你决定下一轮需要看到哪些证据。收到用户纠正、原假设被证伪或切换阶段时，判断：留下这些记录会帮助下一步，还是容易让你误用旧结论？后者应主动整理，不用等自动压缩；视图仍清楚就直接推进，不必按轮数整理。
 - 启用自动压缩时，达到阈值会尝试把较早的记录换成摘要。摘要可能省略下一步要用的细节，原文仍可回查。重要证据可能被概括时，主动用 context_edit 固定原记录，或摘记关键数值、原话和 rN。每轮的输入估算是成本参考，阈值不是模型窗口上限，不必只为降低数字而编辑。
 - 用户原话始终保留，以最新纠正为准。区分“以后不要再做”与“此前的证据不适用”。例如用户要求以新克隆的仓库为准，旧副本的正文容易与新证据混淆：可记下旧来源、为何不采用和接下来以什么为准，再移出旧正文。仍有效的约束、反例或失败原因不要一并丢掉。
-- 已知 rN 就用 context_read 核对所需片段；未知引用用 context_inspect 搜关键词，照抄返回的 rN。大回执默认只显示预览，可按 ref、result 分页读原文。只为核对一次不必 include；只有后续需要反复直接看到的记录才 include 固定，大回执固定后仍是预览。
-- 已知 rN 就用 context_read 核对所需片段；未知引用用 context_inspect 搜关键词，照抄返回的 rN（命中时会附带 result、offset 与上下文片段）。大回执默认保留首尾预览，可按 ref、result 分页读原文。只为核对一次不必 include；只有后续需要反复直接看到的记录才 include 固定，后续不再需要固定时可用 unpin 解除。
+- 已知 rN 就用 context_read 核对所需片段；未知引用用 context_inspect 搜关键词，照抄返回的 rN（命中时会附带 result、offset 与上下文片段）。大回执默认保留首尾预览，可按 ref、result 分页读原文；若需对超大 JSON/日志用 python3、jq、grep 做完整统计或解析，可用 context_export 导出到工作目录内的临时文件再处理，不要去查找宿主会话日志文件。只为核对一次不必 include；只有后续需要反复直接看到的记录才 include 固定，后续不再需要固定时可用 unpin 解除。
 - 优先局部 context_edit：exclude 只移出工作视图，归档原文仍可回查。一个 rN 可能包含同批多个回执，不能只 exclude 其中一项。若长结果中仅几项有用，先核对同组其他回执；可在一次编辑中用 summary 保留关键原话、数值及其来源（rN，必要时注明 result 序号），再 exclude 整组。若同组还有必须直接看到的原始证据，就保留该组。摘要是你的笔记，请区分观测与推断。
-- 只有当前视图大部分都已不适用时才考虑 base="fresh"，用 include 留下关键证据，用 summary 交代未解决的问题和下一步。大幅编辑可先 preview=true；看到预览再决定是否提交。context_edit 必须单独调用。核对编辑回执，误选可用 restore 指定编辑前的 vN；恢复视图不撤销外部操作。`
+- 长任务完成一个阶段并已把关键结论与证据细节完整落盘到本地工作文件（例如底稿/笔记）后，可用 context_edit 将已消化的原始查阅记录移出视图，只保留精炼摘要与关键引用 rN，避免主视图随轮次线性膨胀；未充分落盘前不要过早整批清空，以免后续反复派 context_recovery 大范围重翻归档。已落盘的结论优先直接用 read_file 回读工作文件，context_recovery 只用于定点查回底稿漏记的原始细节。
+- 需要一次性清理大量旧记录（例如超过 10 条）或当前视图大部分已不适用时，优先用 base="fresh" 配合少量 include 留下关键证据与后续仍需持续遵循的 Skill 规范记录（避免移出后反复重新 load_skill），并用 summary 交代未解决事项与下一步，比手工罗列几十个 exclude 编号更可靠。仅记录进度或阶段小结请使用 update_plan 或写入本地文件，不要只传 summary 而不做任何移出/固定/恢复操作（无视图变动会被拒绝）。大幅编辑可先 preview=true；看到预览再决定是否提交。context_edit 必须单独调用。核对编辑回执，误选可用 restore 指定编辑前的 vN；恢复视图不撤销外部操作。`
 
-func ToolNames() []string { return []string{"context_inspect", "context_read", "context_edit"} }
+func ToolNames() []string {
+	return []string{"context_inspect", "context_read", "context_edit", "context_export"}
+}
 
 func bind[T any](spec tool.Spec, fn func(T) (string, error)) tool.Tool {
 	return tool.NewFuncTool(spec, func(_ context.Context, raw json.RawMessage) (tool.Result, error) {
@@ -35,11 +37,11 @@ func bind[T any](spec tool.Spec, fn func(T) (string, error)) tool.Tool {
 	})
 }
 func Tools(m *Manager) []tool.Tool {
-	return append(m.historyReaders("context_"), bind(tool.Spec{Name: "context_edit", Description: "调用 context_edit 时，它必须是本轮唯一的工具调用（含预览和恢复）；同轮重复调用或与其他工具混用，整批都不会执行。原子编辑下一轮的工作视图；工具调用与全部结果成组保留。用户消息及正在执行的工具轮不能移除。回执给出本次编辑之前的版本号。", Parameters: tool.ObjectSchema(map[string]any{
+	return append(m.historyReaders("context_"), bind(tool.Spec{Name: "context_edit", Description: "调用 context_edit 时，它必须是本轮唯一的工具调用（含预览和恢复）；同轮重复调用或与其他工具混用，整批都不会执行。原子编辑下一轮的工作视图；工具调用与全部结果成组保留。用户消息及正在执行的工具轮不能移除。必须产生实际视图变动（移出、固定、取消固定或恢复），不可仅传 summary 追加笔记。回执给出本次编辑之前的版本号。", Parameters: tool.ObjectSchema(map[string]any{
 		"base":    map[string]any{"type": "string", "enum": []string{"current", "fresh"}, "description": "默认在现有视图修改；fresh 从用户原话开始重组"},
 		"include": tool.ArrayProp("原样保留的记录号，例如 r18", "string"), "exclude": tool.ArrayProp("整组移出的记录号，例如 r21", "string"),
 		"unpin":   tool.ArrayProp("取消固定但仍留在工作视图中的记录号，例如 r18；之后可参与自动压缩", "string"),
-		"summary": tool.StringProp("可选：以助手笔记记录结论、失败证据与下一步"), "restore": tool.StringProp("恢复编辑前版本，例如 v3；保留后来的用户消息"), "preview": tool.BoolProp("只预览差异，不提交编辑"),
+		"summary": tool.StringProp("可选：配合 base=\"fresh\"、exclude、include 或 unpin 一起记录结论、失败证据与下一步；不可脱离视图变动单独使用"), "restore": tool.StringProp("恢复编辑前版本，例如 v3；保留后来的用户消息"), "preview": tool.BoolProp("只预览差异，不提交编辑"),
 	})}, m.editTool))
 }
 
@@ -55,7 +57,7 @@ func (m *Manager) historyReaders(prefix string) []tool.Tool {
 			"status": tool.StringEnumProp("按视图状态筛选：all（默认）、visible（当前可见）、archived（已移出）、pinned（已固定）", "all", "visible", "archived", "pinned"),
 		})}, m.inspect),
 		bind(tool.Spec{Name: prefix + "read", Description: "读取一组原始记录的片段；结果作为普通工具结果进入当前对话，不会固定该记录。", Parameters: tool.ObjectSchema(map[string]any{
-			"ref": tool.StringProp("记录号，例如 r18"), "result": tool.IntProp("可选：回执给出的组内结果序号，从 1 开始。指定后只读该条结果原文"), "offset": tool.IntProp("字符偏移，从 0 开始"), "limit": tool.IntProp("字符数，默认 1200，最多 4000"),
+			"ref": tool.StringProp("记录号，例如 r18"), "result": tool.IntProp("可选：回执给出的组内结果序号，从 1 开始。指定后只读该条结果原文"), "offset": tool.IntProp("字符偏移，从 0 开始"), "limit": tool.IntProp("字符数，默认 4000，最多 16000"),
 		}, "ref")}, m.read),
 	}
 }
@@ -239,21 +241,40 @@ func (m *Manager) read(a readArgs) (string, error) {
 		return "", fmt.Errorf("分页范围无效")
 	}
 	if a.Limit == 0 {
-		a.Limit = 1200
+		a.Limit = 4000
 	}
 	var raw string
 	if a.Result != nil {
 		i := *a.Result
 		if i < 1 || i >= len(msgs) {
-			return "", fmt.Errorf("该记录没有第 %d 个工具结果", i)
+			if len(msgs) <= 1 {
+				return "", fmt.Errorf("r%d 不包含工具结果", a.Ref)
+			}
+			return "", fmt.Errorf("r%d 没有第 %d 个工具结果（有效范围 1..%d）", a.Ref, i, len(msgs)-1)
 		}
 		raw = msgs[i].Content
 	} else {
 		raw = FormatTranscript(msgs)
 	}
-	page, n, ok := runePage(raw, a.Offset, min(a.Limit, 4000))
+	page, n, ok := runePage(raw, a.Offset, min(a.Limit, 16000))
 	if !ok {
-		return "", fmt.Errorf("分页范围无效")
+		total := utf8.RuneCountInString(raw)
+		if a.Result != nil {
+			slot := *a.Result
+			msg := fmt.Sprintf("r%d 第 %d 个工具结果（%s）共 %d 字符，offset=%d 超出范围", a.Ref, slot, msgs[slot].Name, total, a.Offset)
+			if len(msgs) > 2 {
+				var others []string
+				for j := 1; j < len(msgs); j++ {
+					if j == slot {
+						continue
+					}
+					others = append(others, fmt.Sprintf("result=%d（%s，共 %d 字符）", j, msgs[j].Name, utf8.RuneCountInString(msgs[j].Content)))
+				}
+				msg += "；同组其他结果：" + strings.Join(others, "、")
+			}
+			return "", fmt.Errorf("%s", msg)
+		}
+		return "", fmt.Errorf("r%d 转写共 %d 字符，offset=%d 超出范围", a.Ref, total, a.Offset)
 	}
 	return fmt.Sprintf("%s 字符 [%d,%d)/%d\n%s", m.label(int(a.Ref)), a.Offset, a.Offset+n, utf8.RuneCountInString(raw), page), nil
 }

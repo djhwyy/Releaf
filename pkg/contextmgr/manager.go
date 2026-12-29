@@ -13,8 +13,17 @@ import (
 
 // 引用从 1 开始。一组工具调用和全部返回共享一个引用，不能拆开编辑。
 type record struct {
-	Messages []*llm.Message `json:"messages"`
-	Sources  []int          `json:"sources,omitempty"`
+	Messages     []*llm.Message `json:"messages"`
+	Sources      []int          `json:"sources,omitempty"`
+	FreshBudgets []int          `json:"fresh_budgets,omitempty"`
+}
+
+func (r record) freshBudgetFor(slot int) int {
+	idx := slot - 1
+	if idx < 0 || idx >= len(r.FreshBudgets) {
+		return 0
+	}
+	return r.FreshBudgets[idx]
 }
 
 type view struct {
@@ -40,6 +49,8 @@ type Mutation struct {
 	Action                                                   string
 	Version                                                  int
 	MessagesBefore, MessagesAfter, TokensBefore, TokensAfter int
+	SkippedProtected                                         []int
+	SkippedAbsent                                            []int
 }
 
 type Stats struct{ Messages, EstimatedTokens, ArchivedToolResults int }
@@ -61,6 +72,10 @@ func (m *Manager) Append(msg *llm.Message) {
 func (m *Manager) AppendUser(text string) { m.Append(&llm.Message{Role: llm.RoleUser, Content: text}) }
 
 func (m *Manager) AppendToolResult(id, name, content string) error {
+	return m.AppendToolResultWithImages(id, name, content, nil)
+}
+
+func (m *Manager) AppendToolResultWithImages(id, name, content string, images []llm.ImagePart) error {
 	ref := m.open()
 	if ref == 0 {
 		return fmt.Errorf("没有等待结果的工具轮：%s", id)
@@ -70,18 +85,119 @@ func (m *Manager) AppendToolResult(id, name, content string) error {
 	if want.ID != id || want.Function.Name != name {
 		return fmt.Errorf("工具结果与待完成调用 %s/%s 不匹配", want.Function.Name, want.ID)
 	}
-	r.Messages = append(r.Messages, &llm.Message{Role: llm.RoleTool, ToolCallID: id, Name: name, Content: content})
-	if len(r.Messages)-1 == len(r.Messages[0].ToolCalls) && len(m.records) > ref {
-		// 执行期间把未闭合的工具组留在末尾，以便收齐回执。在此期间新建的
-		// 记录只可能是工作摘要；闭合后把工具组放回这些可见摘要之前。
-		refs := m.active.Refs
-		last := len(refs) - 1
-		if pos := slices.IndexFunc(refs[:last], func(id int) bool { return id > ref }); pos >= 0 {
-			copy(refs[pos+1:], refs[pos:last])
-			refs[pos] = ref
+	r.Messages = append(r.Messages, &llm.Message{Role: llm.RoleTool, ToolCallID: id, Name: name, Content: content, Images: slices.Clone(images)})
+	if len(r.Messages)-1 == len(r.Messages[0].ToolCalls) {
+		m.freezeFreshBudgets(ref)
+		if len(m.records) > ref {
+			// 执行期间把未闭合的工具组留在末尾，以便收齐回执。在此期间新建的
+			// 记录只可能是工作摘要；闭合后把工具组放回这些可见摘要之前。
+			refs := m.active.Refs
+			last := len(refs) - 1
+			if pos := slices.IndexFunc(refs[:last], func(id int) bool { return id > ref }); pos >= 0 {
+				copy(refs[pos+1:], refs[pos:last])
+				refs[pos] = ref
+			}
 		}
 	}
 	return nil
+}
+
+// freezeFreshBudgets 在工具组闭合瞬间按当前可用预算为同批普通工具结果冻结首次展示上限，
+// 后续轮次保持字节级稳定不破坏 KV Cache；load_skill 独立豁免，旧结果仍交由 MicroCompact 折叠。
+func (m *Manager) freezeFreshBudgets(ref int) {
+	rec := &m.records[ref-1]
+	resultCount := len(rec.Messages) - 1
+	if resultCount <= 0 {
+		return
+	}
+	runeCounts := make([]int, resultCount)
+	normalSlots := make([]int, 0, resultCount)
+	totalDemand := 0
+	anyTruncated := false
+	for idx := 0; idx < resultCount; idx++ {
+		msg := rec.Messages[idx+1]
+		if msg == nil || msg.Role != llm.RoleTool {
+			continue
+		}
+		count := utf8.RuneCountInString(msg.Content)
+		runeCounts[idx] = count
+		if msg.Name == "load_skill" {
+			continue
+		}
+		normalSlots = append(normalSlots, idx)
+		demand := min(count, inlineResultRunes)
+		totalDemand += demand
+		if count > inlineResultRunes {
+			anyTruncated = true
+		}
+	}
+	if len(normalSlots) == 0 {
+		return
+	}
+	batchBudget := m.freshBatchBudget(ref, normalSlots, runeCounts)
+	if totalDemand <= batchBudget && !anyTruncated {
+		return
+	}
+	budgets := make([]int, resultCount)
+	if totalDemand <= batchBudget {
+		for _, idx := range normalSlots {
+			if runeCounts[idx] > inlineResultRunes {
+				budgets[idx] = inlineResultRunes
+			}
+		}
+		rec.FreshBudgets = budgets
+		return
+	}
+	// 注水分配：小结果完整保留，超出均分额的大结果按剩余总额公平共享。
+	order := slices.Clone(normalSlots)
+	slices.SortFunc(order, func(left, right int) int {
+		leftDemand := min(runeCounts[left], inlineResultRunes)
+		rightDemand := min(runeCounts[right], inlineResultRunes)
+		if leftDemand != rightDemand {
+			return leftDemand - rightDemand
+		}
+		return left - right
+	})
+	remaining := batchBudget
+	for pos, idx := range order {
+		leftCount := len(order) - pos
+		share := remaining / leftCount
+		demand := min(runeCounts[idx], inlineResultRunes)
+		if demand <= share {
+			if runeCounts[idx] > demand {
+				budgets[idx] = demand
+			}
+			remaining -= demand
+		} else {
+			budgets[idx] = max(1, share)
+			remaining -= budgets[idx]
+		}
+	}
+	rec.FreshBudgets = budgets
+}
+
+func (m *Manager) freshBatchBudget(ref int, normalSlots []int, runeCounts []int) int {
+	if m.threshold <= 0 {
+		return batchFreshResultRunes
+	}
+	priorRefs := without(m.active.Refs, ref)
+	priorTokens := m.scaleTokens(EstimateTokens(m.messages(priorRefs)) + m.overhead)
+	availTokens := m.threshold - priorTokens
+	budget := availTokens * 60 / 100
+	if budget > batchFreshResultRunes {
+		budget = batchFreshResultRunes
+	}
+	largeCount := 0
+	for _, idx := range normalSlots {
+		if runeCounts[idx] > minFreshResultRunes {
+			largeCount++
+		}
+	}
+	floor := min(minFreshBatchFloorCap, max(1, largeCount)*minFreshResultRunes)
+	if budget < floor {
+		budget = floor
+	}
+	return budget
 }
 
 // 返回尚未收齐工具结果的记录；闭合后原文不再改变。
@@ -116,8 +232,9 @@ func (m *Manager) projectMessages(ids []int, applyFold bool) []*llm.Message {
 	var out []*llm.Message
 	for _, id := range ids {
 		folded := applyFold && slices.Contains(m.active.Folded, id)
-		for slot, msg := range m.records[id-1].Messages {
-			out = append(out, visibleMessage(id, slot, msg, folded))
+		rec := m.records[id-1]
+		for slot, msg := range rec.Messages {
+			out = append(out, visibleMessage(id, slot, msg, folded, rec.freshBudgetFor(slot)))
 		}
 	}
 	return out
@@ -143,7 +260,7 @@ func (m *Manager) CloneInherited() *Manager {
 			child.Append(&llm.Message{Role: llm.RoleAssistant, Content: "[父 Agent 未完成的工具调用已省略]"})
 			continue
 		}
-		child.add(record{llm.CloneMessages(r.Messages), slices.Clone(r.Sources)})
+		child.add(record{Messages: llm.CloneMessages(r.Messages), Sources: slices.Clone(r.Sources), FreshBudgets: slices.Clone(r.FreshBudgets)})
 	}
 	child.active = m.active.clone()
 	child.active.Refs = without(child.active.Refs, open)
@@ -221,13 +338,18 @@ func (m *Manager) edit(e Edit, action string) (Mutation, error) {
 		folded[id] = true
 	}
 	seen := map[int]bool{}
+	var invalidRefs []string
 	for _, ids := range [][]int{e.Include, e.Exclude, e.Unpin} {
 		for _, id := range ids {
 			if id <= 0 || id > len(m.records) || id == open || seen[id] {
-				return Mutation{}, fmt.Errorf("引用 r%d 无效、重复或尚未闭合", id)
+				invalidRefs = append(invalidRefs, fmt.Sprintf("r%d", id))
+				continue
 			}
 			seen[id] = true
 		}
+	}
+	if len(invalidRefs) > 0 {
+		return Mutation{}, fmt.Errorf("引用 %s 无效、重复或尚未闭合", strings.Join(invalidRefs, "、"))
 	}
 	for _, id := range e.Include {
 		show[id] = true
@@ -240,22 +362,30 @@ func (m *Manager) edit(e Edit, action string) (Mutation, error) {
 			current[id] = true
 		}
 	}
+	var skippedProtected, skippedAbsent []int
 	for _, id := range e.Exclude {
 		if m.records[id-1].Messages[0].Role == llm.RoleUser {
-			return Mutation{}, fmt.Errorf("用户原话 r%d 受保护", id)
+			skippedProtected = append(skippedProtected, id)
+			continue
 		}
 		if !current[id] {
-			return Mutation{}, fmt.Errorf("r%d 已不在工作视图中；请用 context_inspect 核对目标", id)
+			skippedAbsent = append(skippedAbsent, id)
+			continue
 		}
 		delete(show, id)
 		delete(pin, id)
 		delete(folded, id)
 	}
+	var notPinned []string
 	for _, id := range e.Unpin {
 		if !pin[id] {
-			return Mutation{}, fmt.Errorf("r%d 当前未被固定；请用 context_inspect 核对目标", id)
+			notPinned = append(notPinned, fmt.Sprintf("r%d", id))
+			continue
 		}
 		delete(pin, id)
+	}
+	if len(notPinned) > 0 {
+		return Mutation{}, fmt.Errorf("%s 当前未被固定；请用 context_inspect 核对目标", strings.Join(notPinned, "、"))
 	}
 	next := view{}
 	var removed []int
@@ -291,7 +421,25 @@ func (m *Manager) edit(e Edit, action string) (Mutation, error) {
 		}
 	}
 	summary := strings.TrimSpace(e.Summary)
-	if summary == "" && slices.Equal(next.Refs, without(m.active.Refs, open)) && slices.Equal(next.Pins, m.active.Pins) && slices.Equal(next.Folded, m.active.Folded) {
+	viewUnchanged := slices.Equal(next.Refs, without(m.active.Refs, open)) && slices.Equal(next.Pins, m.active.Pins) && slices.Equal(next.Folded, m.active.Folded)
+	if viewUnchanged {
+		var reasons []string
+		if len(skippedProtected) > 0 {
+			reasons = append(reasons, "受保护的用户原话："+formatRefList(skippedProtected))
+		}
+		if len(skippedAbsent) > 0 {
+			reasons = append(reasons, "已不在当前视图中："+formatRefList(skippedAbsent))
+		}
+		if summary != "" {
+			msg := "本次 context_edit 未移出、固定、解除固定或恢复任何记录；仅记录进度或摘要请使用 update_plan 或写入本地文件，若要瘦身视图请配合 base=\"fresh\" 或指定有效的 exclude 记录号"
+			if len(reasons) > 0 {
+				msg += "（已跳过 " + strings.Join(reasons, "；") + "）"
+			}
+			return Mutation{}, fmt.Errorf("%s", msg)
+		}
+		if len(reasons) > 0 {
+			return Mutation{}, fmt.Errorf("视图没有变化（已跳过 %s）", strings.Join(reasons, "；"))
+		}
 		return Mutation{}, fmt.Errorf("视图没有变化")
 	}
 	before := m.messages(m.active.Refs)
@@ -321,9 +469,26 @@ func (m *Manager) edit(e Edit, action string) (Mutation, error) {
 	}
 	m.active = next
 	after := m.messages(next.Refs)
-	mut := Mutation{action, len(m.versions), len(before), len(after), EstimateTokens(before), EstimateTokens(after)}
+	mut := Mutation{
+		Action:           action,
+		Version:          len(m.versions),
+		MessagesBefore:   len(before),
+		MessagesAfter:    len(after),
+		TokensBefore:     EstimateTokens(before),
+		TokensAfter:      EstimateTokens(after),
+		SkippedProtected: skippedProtected,
+		SkippedAbsent:    skippedAbsent,
+	}
 	m.pending = append(m.pending, mut)
 	return mut, nil
+}
+
+func formatRefList(ids []int) string {
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = fmt.Sprintf("r%d", id)
+	}
+	return strings.Join(parts, "、")
 }
 
 func without(ids []int, id int) []int {
@@ -375,11 +540,12 @@ func (m *Manager) MicroCompact(keep int, allowFoldUser bool) (Mutation, bool) {
 			continue
 		}
 		if r.Messages[0].Role == llm.RoleUser {
-			if !allowFoldUser || len(r.Messages[0].Content) <= inlineResultBytes {
+			hasImages := len(r.Messages[0].Images) > 0
+			if !hasImages && (!allowFoldUser || !exceedsRunes(r.Messages[0].Content, inlineResultRunes)) {
 				continue
 			}
 			origTokens := EstimateTokens(m.messages([]int{id}))
-			foldedMsg := visibleMessage(id, 0, r.Messages[0], true)
+			foldedMsg := visibleMessage(id, 0, r.Messages[0], true, 0)
 			if EstimateTokens([]*llm.Message{foldedMsg}) < origTokens {
 				toFold = append(toFold, id)
 			}
@@ -389,10 +555,10 @@ func (m *Manager) MicroCompact(keep int, allowFoldUser bool) (Mutation, bool) {
 		var foldedMsgs []*llm.Message
 		canFold := false
 		for slot, msg := range r.Messages {
-			if msg.Role == llm.RoleTool && len(msg.Content) > microCompactMinBytes && len(msg.Content) <= inlineResultBytes {
+			if len(msg.Images) > 0 || (msg.Role == llm.RoleTool && exceedsRunes(msg.Content, microCompactMinRunes)) {
 				canFold = true
 			}
-			foldedMsgs = append(foldedMsgs, visibleMessage(id, slot, msg, true))
+			foldedMsgs = append(foldedMsgs, visibleMessage(id, slot, msg, true, r.freshBudgetFor(slot)))
 		}
 		if canFold && EstimateTokens(foldedMsgs) < origTokens {
 			toFold = append(toFold, id)
@@ -422,7 +588,14 @@ func (m *Manager) MicroCompact(keep int, allowFoldUser bool) (Mutation, bool) {
 	}
 	m.active.Folded = nextFolded
 	after := m.messages(m.active.Refs)
-	mut := Mutation{"micro_compact", len(m.versions), len(before), len(after), EstimateTokens(before), EstimateTokens(after)}
+	mut := Mutation{
+		Action:         "micro_compact",
+		Version:        len(m.versions),
+		MessagesBefore: len(before),
+		MessagesAfter:  len(after),
+		TokensBefore:   EstimateTokens(before),
+		TokensAfter:    EstimateTokens(after),
+	}
 	m.pending = append(m.pending, mut)
 	return mut, true
 }
@@ -511,7 +684,7 @@ func (m *Manager) selectSummaryBatch(ids []int, maxChars int) (selected []int, s
 			if len(selected) == 0 && chunkRunes > maxChars {
 				var foldedMsgs []*llm.Message
 				for slot, msg := range m.records[id-1].Messages {
-					foldedMsgs = append(foldedMsgs, visibleMessage(id, slot, msg, true))
+					foldedMsgs = append(foldedMsgs, visibleMessage(id, slot, msg, true, 0))
 				}
 				recMsgs = foldedMsgs
 				chunk = fmt.Sprintf("=== r%d ===\n%s", id, FormatTranscript(recMsgs))
@@ -543,7 +716,7 @@ func (m *Manager) compactContextBrief() string {
 	if len(users) > 0 {
 		b.WriteString("[用户目标与后续纠正（原文自动保留，仅作取舍依据，勿重复复述）]\n")
 		for _, id := range users {
-			msg := visibleMessage(id, 0, m.records[id-1].Messages[0], false)
+			msg := visibleMessage(id, 0, m.records[id-1].Messages[0], false, 0)
 			fmt.Fprintf(&b, "- r%d: %s\n", id, short(msg.Content, 300))
 		}
 	}
@@ -560,6 +733,17 @@ func FormatTranscript(msgs []*llm.Message) string {
 	var b strings.Builder
 	for _, msg := range msgs {
 		fmt.Fprintf(&b, "[%s %s %s] %s\n", msg.Role, msg.Name, msg.ToolCallID, msg.Content)
+		for _, img := range msg.Images {
+			label := img.Label
+			if label == "" {
+				label = "image"
+			}
+			if img.Width > 0 && img.Height > 0 {
+				fmt.Fprintf(&b, "[image %s %dx%d %s]\n", label, img.Width, img.Height, img.MimeType)
+			} else {
+				fmt.Fprintf(&b, "[image %s %s]\n", label, img.MimeType)
+			}
+		}
 		for _, c := range msg.ToolCalls {
 			fmt.Fprintf(&b, "[%s %s] %s\n", c.Function.Name, c.ID, c.Function.Arguments)
 		}

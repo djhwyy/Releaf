@@ -22,6 +22,9 @@ import (
 // ToolNameDelegateTask 是主 Agent 用于下发子任务给子 Agent 的工具名。
 const ToolNameDelegateTask = "delegate_task"
 
+// DefaultSubagentMaxTurns 是未显式配置 subagent_max_turns 时的默认子 Agent 轮数上限。
+const DefaultSubagentMaxTurns = agent.DefaultMaxTurns
+
 // Options 是子 Agent 管理器的配置。
 type Options struct {
 	Preferences *preference.Store
@@ -137,6 +140,8 @@ func (m *Manager) PromptSection() string {
 		fmt.Fprintf(&b, "- %s: %s\n", name, oneLine(t.Description))
 	}
 	b.WriteString("使用建议：在 task 中写清目标、约束、已有信息与期望输出；inherit_context=true 会复制调用前的工作视图、可检索原文和历史版本（不含未闭合的工具轮），false 则子 Agent 从空上下文开始。")
+	b.WriteString("遇到需要大量翻查文档、代码库或多条检索的独立调研子目标时，优先下发给 explorer 子 Agent（inherit_context=false），把检索过程隔离在子上下文中，主视图只保留提炼后的结论与引用。")
+	b.WriteString("若接下来没有其他独立工作可做、只想等待子 Agent 结果，直接省略 background（可在同一轮并行下发多个同步 delegate_task）；仅在准备并行推进主线任务时才使用 background=true，避免用 job_wait 反复空转轮询。")
 	if _, ok := m.types[TypeContextRecovery]; ok {
 		b.WriteString("\n已知 rN 只需看一小段时直接 context_read；不知道证据在哪、需多次搜索或对照历史时，派遣 context_recovery，给出问题及已知线索。此角色必须省略 inherit_context 或设为 false，只能只读查询父会话。通常保留它返回的短证据即可；需要固定原记录时由你单独调用 context_edit(include)。")
 	}
@@ -172,7 +177,8 @@ func (m *Manager) delegateSpec() tool.Spec {
 		},
 		"task":            tool.StringProp("要下发的完整任务描述：目标、约束、已有信息、期望输出。子 Agent 只能看到任务文本，以及 inherit_context=true 时继承的上下文。"),
 		"inherit_context": tool.BoolProp("是否复制主 Agent 的工作视图、历史原文与版本（默认 false）。context_recovery 只按需查询父记录，必须省略或为 false。"),
-		"background":      tool.BoolProp("默认 false，同步返回结果。true 先返回 job_id；可继续独立工作，再 job_wait / job_result，放弃时 job_cancel。受理不代表完成。"),
+		"background":      tool.BoolProp("默认 false（同步等待，可同批并行发多个 delegate_task）。仅当你打算期间继续做其他独立工作时传 true，再按需 job_wait / job_result。"),
+		"max_turns":       tool.IntProp("可选：为本次子任务设置更紧的模型轮数上限（不能超过宿主配置的上限）。"),
 	}, "type", "task")
 	return tool.Spec{
 		Name:        ToolNameDelegateTask,
@@ -187,6 +193,7 @@ func (m *Manager) prepareDelegate(ctx context.Context, raw json.RawMessage) (too
 		Task           string `json:"task"`
 		InheritContext bool   `json:"inherit_context"`
 		Background     bool   `json:"background"`
+		MaxTurns       *int   `json:"max_turns"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return nil, fmt.Errorf("参数解析失败: %w", err)
@@ -256,9 +263,23 @@ func (m *Manager) prepareDelegate(ctx context.Context, raw json.RawMessage) (too
 	}
 
 	childID := fmt.Sprintf("%s-%d", typeName, m.seq.Add(1))
+	childMaxTurns := m.maxTurns
+	if childMaxTurns <= 0 {
+		childMaxTurns = DefaultSubagentMaxTurns
+	}
+	if args.MaxTurns != nil && *args.MaxTurns > 0 && *args.MaxTurns < childMaxTurns {
+		childMaxTurns = *args.MaxTurns
+	}
 	return func(ctx context.Context) (tool.Result, error) {
 		onEvent := func(ev agent.Event) {
-			ev.JobID = agent.ReportJobProgress(ctx)
+			activity := ""
+			switch ev.Type {
+			case agent.EventTurnStart:
+				activity = fmt.Sprintf("turn %d/%d", ev.Turn, childMaxTurns)
+			case agent.EventToolStart:
+				activity = fmt.Sprintf("turn %d/%d · %s", ev.Turn, childMaxTurns, ev.ToolName)
+			}
+			ev.JobID = agent.ReportJobActivity(ctx, activity)
 			if m.onEvent == nil {
 				return
 			}
@@ -270,8 +291,9 @@ func (m *Manager) prepareDelegate(ctx context.Context, raw json.RawMessage) (too
 		}
 		child := agent.New(m.client, childTools, childCtx, agent.Options{
 			Worker:                true,
+			EnablePlan:            !recovery,
 			SystemPrompt:          m.systemPrompt(typ),
-			MaxTurns:              m.maxTurns,
+			MaxTurns:              childMaxTurns,
 			AutoCompactTokens:     m.autoCompactTokens,
 			AutoCompactKeepRecent: m.autoCompactKeepRecent,
 			Streaming:             m.streaming,
@@ -310,7 +332,7 @@ func (m *Manager) buildChildRegistry(childCtx *contextmgr.Manager) (*tool.Regist
 		return !contextNames[name]
 	})
 	if parentHasContext {
-		for _, t := range contextmgr.Tools(childCtx) {
+		for _, t := range contextmgr.ToolsInWorkdir(childCtx, m.workdir) {
 			name := t.Spec().Name
 			if !m.tools.Has(name) {
 				continue
@@ -336,6 +358,9 @@ func (m *Manager) systemPrompt(t Type) string {
 	}
 	fmt.Fprintf(&b, "- 工作目录: %s\n", workdir)
 	b.WriteString("- 你是主 Agent 下发的子 Agent，初始工具与 skill 范围与主 Agent 相同；如系统提示中包含可用 Skills，请按需调用 load_skill 加载后再使用。\n")
+	b.WriteString("- 文件与搜索工具（read_file、write_file、edit_file、list_files、glob、grep、view_image、context_export）仅限工作目录内路径；Skill 正文及 references/ 文档通过 load_skill（或 context_read）读取，不要用 read_file 访问技能绝对路径，也不要用 bash ls/find 探测技能目录。\n")
+	b.WriteString("- 除非任务明确指定外部路径，禁止通过 bash 扫描主目录 ~、根目录 /、~/.releaf/sessions 或其他会话工作区，禁止读取/复制工作区外的历史任务产物与会话日志，禁止使用 security 或 git credential 探测系统钥匙串或本地凭据。\n")
+	b.WriteString("- 执行 git、ssh 等远端命令时保持非交互（如 GIT_TERMINAL_PROMPT=0、BatchMode=yes）；遇到明确的认证或权限拒绝核实一次即可，不要反复换参数试探。\n")
 	b.WriteString("- 不要尝试再次下发子 Agent（你不会获得 delegate_task 工具）。\n")
 	b.WriteString("- 主 Agent 只会看到你的最终回复，请返回自包含、简洁、可验证的结果。\n")
 	b.WriteString("\n## 上下文自我管理\n")

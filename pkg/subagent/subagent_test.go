@@ -268,7 +268,7 @@ func TestDelegateTaskDirectAndToolScope(t *testing.T) {
 		}
 		parentNames = append(parentNames, s.Name)
 	}
-	for _, want := range []string{"custom_echo", "list_skills", "load_skill", "context_edit", "context_inspect", "context_read"} {
+	for _, want := range []string{"custom_echo", "list_skills", "load_skill", "context_edit", "context_inspect", "context_read", "update_plan"} {
 		if !containsName(names, want) {
 			t.Fatalf("子 Agent 缺少工具 %q: %v", want, names)
 		}
@@ -276,8 +276,8 @@ func TestDelegateTaskDirectAndToolScope(t *testing.T) {
 	if containsName(names, ToolNameDelegateTask) {
 		t.Fatalf("子 Agent 不应获得 delegate_task: %v", names)
 	}
-	if len(names) != len(parentNames) {
-		t.Fatalf("子 Agent 工具数量 %d 与父 Agent(除 delegate_task) %d 不一致: child=%v parent=%v", len(names), len(parentNames), names, parentNames)
+	if len(names) != len(parentNames)+1 {
+		t.Fatalf("子 Agent 工具数量 %d 应为父 Agent(除 delegate_task) %d + update_plan: child=%v parent=%v", len(names), len(parentNames), names, parentNames)
 	}
 	// 父上下文没有被写入任务或子 Agent 消息
 	if len(parentCtx.Messages()) != 0 {
@@ -581,5 +581,123 @@ func TestDelegateChildFailure(t *testing.T) {
 	res := reg.Execute(ctx, ToolNameDelegateTask, json.RawMessage(`{"type":"general","task":"x"}`))
 	if !res.IsError || !strings.Contains(res.Content, "[子 Agent 执行失败]") || !strings.Contains(res.Content, "mock model failure") {
 		t.Fatalf("unexpected failure result: %+v", res)
+	}
+}
+
+func TestNormalSubagentGetsUpdatePlanAndContextRecoveryDoesNot(t *testing.T) {
+	explorerTurns := 0
+	sawExplorerPlanTool := false
+	sawExplorerPlanTail := false
+	sawRecoveryPlanTool := false
+	client := &fakeClient{respond: func(req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		sys := req.Messages[0].Content
+		if strings.Contains(sys, "负责恢复父会话的历史证据") {
+			for _, spec := range req.Tools {
+				if spec.Name == "update_plan" {
+					sawRecoveryPlanTool = true
+				}
+			}
+			return &llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, Content: "无匹配记录"}}, nil
+		}
+		explorerTurns++
+		if explorerTurns == 1 {
+			for _, spec := range req.Tools {
+				if spec.Name == "update_plan" {
+					sawExplorerPlanTool = true
+				}
+			}
+			return &llm.ChatResponse{Message: llm.Message{
+				Role: llm.RoleAssistant,
+				ToolCalls: []llm.ToolCall{{
+					ID:       "p1",
+					Type:     "function",
+					Function: llm.FunctionCall{Name: "update_plan", Arguments: `{"steps":[{"step":"核对模块A","status":"in_progress"},{"step":"核对模块B","status":"pending"}]}`},
+				}},
+			}}, nil
+		}
+		if strings.Contains(req.Messages[len(req.Messages)-1].Content, "[当前任务计划 v1") {
+			sawExplorerPlanTail = true
+		}
+		return &llm.ChatResponse{Message: llm.Message{Role: llm.RoleAssistant, Content: "调研完成"}}, nil
+	}}
+	_, reg, parentCtx, _ := newTestEnv(t, client, nil)
+	ctx := agent.WithContextManager(context.Background(), parentCtx)
+
+	expRes := reg.Execute(ctx, ToolNameDelegateTask, json.RawMessage(`{"type":"explorer","task":"分析两个模块"}`))
+	if expRes.IsError || !strings.Contains(expRes.Content, "调研完成") {
+		t.Fatalf("explorer 执行失败: %+v", expRes)
+	}
+	if !sawExplorerPlanTool || !sawExplorerPlanTail {
+		t.Fatalf("普通子 Agent 应暴露 update_plan 并在后续轮次尾部回显: tool=%v tail=%v", sawExplorerPlanTool, sawExplorerPlanTail)
+	}
+
+	recRes := reg.Execute(ctx, ToolNameDelegateTask, json.RawMessage(`{"type":"context_recovery","task":"找回 r1"}`))
+	if recRes.IsError {
+		t.Fatalf("context_recovery 执行失败: %+v", recRes)
+	}
+	if sawRecoveryPlanTool {
+		t.Fatal("context_recovery 不应暴露 update_plan")
+	}
+}
+
+func TestSubagentSecurityPromptAndIsolatedContextExport(t *testing.T) {
+	workdir := t.TempDir()
+	parentCtx := contextmgr.New()
+	parentCtx.AppendUser("父会话敏感内容_PARENT_ONLY")
+	reg := tool.NewRegistry()
+	for _, tl := range contextmgr.ToolsInWorkdir(parentCtx, workdir) {
+		if err := reg.Register(tl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.Register(tool.NewFuncTool(tool.Spec{
+		Name:        "big_fetch",
+		Description: "fetch",
+		Parameters:  tool.ObjectSchema(map[string]any{}),
+	}, func(_ context.Context, _ json.RawMessage) (tool.Result, error) {
+		return tool.TextResult(`{"child_payload":"OK_FROM_CHILD"}`), nil
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	turns := 0
+	sawBoundary := false
+	client := &fakeClient{respond: func(req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		turns++
+		if turns == 1 {
+			sys := req.Messages[0].Content
+			if strings.Contains(sys, "~/.releaf/sessions") && strings.Contains(sys, "context_export") {
+				sawBoundary = true
+			}
+			return &llm.ChatResponse{Message: llm.Message{
+				Role:      llm.RoleAssistant,
+				ToolCalls: []llm.ToolCall{{ID: "f1", Type: "function", Function: llm.FunctionCall{Name: "big_fetch", Arguments: `{}`}}},
+			}}, nil
+		}
+		if turns == 2 {
+			return &llm.ChatResponse{Message: llm.Message{
+				Role:      llm.RoleAssistant,
+				ToolCalls: []llm.ToolCall{{ID: "e1", Type: "function", Function: llm.FunctionCall{Name: "context_export", Arguments: `{"ref":"r2","result":1,"path":"_work/child_out.json"}`}}},
+			}}, nil
+		}
+		return textResponse("导出完成"), nil
+	}}
+	mgr, err := NewManager(Options{Client: client, Registry: reg, Workdir: workdir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Register(reg); err != nil {
+		t.Fatal(err)
+	}
+	res := reg.Execute(agent.WithContextManager(context.Background(), parentCtx), ToolNameDelegateTask, json.RawMessage(`{"type":"explorer","task":"拉取并导出"}`))
+	if res.IsError || !strings.Contains(res.Content, "导出完成") {
+		t.Fatalf("explorer 执行失败: %+v", res)
+	}
+	if !sawBoundary {
+		t.Fatal("子 Agent 系统提示词缺少 ~/.releaf/sessions 边界约束或 context_export 说明")
+	}
+	exported, err := os.ReadFile(filepath.Join(workdir, "_work", "child_out.json"))
+	if err != nil || string(exported) != `{"child_payload":"OK_FROM_CHILD"}` {
+		t.Fatalf("子 Agent context_export 未绑定自身归档: err=%v content=%q", err, string(exported))
 	}
 }

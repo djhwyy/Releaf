@@ -104,7 +104,7 @@ api_key = "ollama"                      # 本地无鉴权服务填任意非空�
 
 默认使用混合检索。`remember_preference` 记录规则的适用方式：`always` 是大多数任务适用的默认约定；`conditional` 是只在特定任务生效的规则，可附触发词和同义短语。标签只用于检索，投给主模型的是用户原话。旧记录没有分类时按条件规则检索，不改写数据。每个新请求先限于当前项目和全局范围，再用短语、词和中文相邻字对匹配；不是向量搜索。相同得分优先最近更新。默认项先分配约 220 tokens；加上匹配结果，总预算约 500 tokens。超出预算的规则仍可查询。
 
-候选超过三条、前两条得分接近，或请求提及过去的约定但没有强匹配时，运行时会把原始请求交给只读 `memory_retriever`。它不继承父历史、文件工具或 Skills，只暴露已启用的查询来源，最多四轮，最终最多选三条有出处的原文。普通事实不变成指令。查不到可以返回空；子任务出错则退回直接候选。主 Agent 也能显式派遣此角色。JSONL 中看 `memory_selection.action`（`direct`、`retriever`、`direct_fallback`）与带 `memory_retriever` 标记的子任务事件。
+候选超过三条、前两条得分接近，或请求提及过去的约定但没有强匹配时，运行时会把原始请求交给只读 `memory_retriever`。它不继承父历史、文件工具或 Skills，只暴露已启用的查询来源，每次最多 1000 轮，最终最多选三条有出处的原文。普通事实不变成指令。查不到可以返回空；子任务出错则退回直接候选。主 Agent 也能显式派遣此角色。JSONL 中看 `memory_selection.action`（`direct`、`retriever`、`direct_fallback`）与带 `memory_retriever` 标记的子任务事件。
 
 可设 `RELEAF_MEMORY_MODE=direct` 关闭自动派遣，仅用本地匹配，或 `recent` 恢复单纯按新近顺序装卡；这两种模式不禁止模型主动查询。默认 `hybrid`。卡片不进入会话快照；更新或忘记后在本任务内重新本地匹配，不重复自动派遣。忘记不会重写历史工作消息或日志。
 
@@ -187,7 +187,8 @@ jq -c 'select(.usage != null and .type != "done") | {turn, type, duration_ms, pr
 | `-workdir DIR` | 会话工作目录的父目录，默认 `~/.releaf/workspaces`。 |
 | `-session-dir DIR` | 快照和事件日志目录，默认 `~/.releaf/sessions`。 |
 | `-skills-dir DIR` | Skills 根目录，默认 `~/.releaf/skills`。 |
-| `-max-turns N` | 每次运行的最大模型轮数，默认 `50`。 |
+| `-max-turns N` | 主 Agent 和普通子 Agent 每次运行各自的最大轮数，默认 `1000`；显式参数覆盖 `[agent].max_turns`。 |
+| `-print-runtime` | 以 JSON 输出当前配置生效的模型名和轮数上限，不运行任务。 |
 | `-auto-compact-tokens N` | 自动压缩触发阈值，默认估算 `100000` tokens。`0` 使用内置默认值，负数关闭自动压缩；主动编辑仍可用。 |
 | `-stream=false` | 关闭流式模型调用；默认 `true`。布尔值用等号传入。 |
 | `-system TEXT` | 自定义系统提示词。未设置时使用配置或默认提示。 |

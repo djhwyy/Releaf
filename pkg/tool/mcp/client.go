@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,9 +16,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/djhwyy/Releaf/pkg/llm"
+	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
 const protocolVersion = "2024-11-05"
+
+const defaultRestartMinInterval = 2 * time.Second
 
 // ServerConfig 描述如何启动一个 stdio MCP server。
 type ServerConfig struct {
@@ -79,6 +85,14 @@ type Client struct {
 
 	stderr *tailBuffer
 	info   ServerInfo
+
+	lifecycleMu        sync.Mutex
+	active             *Client
+	userClosed         bool
+	restartMu          sync.Mutex
+	lastRestart        time.Time
+	restartMinInterval time.Duration
+	restarts           int
 }
 
 // Start 启动 MCP server 并完成 initialize 握手。
@@ -174,9 +188,78 @@ func shorten(s string, maxRunes int) string {
 }
 
 // ServerInfo 返回握手得到的服务端信息。
-func (c *Client) ServerInfo() ServerInfo { return c.info }
+func (c *Client) ServerInfo() ServerInfo { return c.current().info }
 
-func (c *Client) StderrTail() string { return c.stderr.String() }
+func (c *Client) StderrTail() string { return c.current().stderr.String() }
+
+func (c *Client) current() *Client {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	if c.active != nil {
+		return c.active
+	}
+	return c
+}
+
+func (c *Client) isClosed() bool {
+	select {
+	case <-c.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) restartInterval() time.Duration {
+	if c.restartMinInterval < 0 {
+		return 0
+	}
+	if c.restartMinInterval > 0 {
+		return c.restartMinInterval
+	}
+	return defaultRestartMinInterval
+}
+
+// ensureAlive 仅在调用发起前检测到连接已意外断开时按需懒重启子进程，
+// 带限频防止崩溃风暴；绝不盲目重试已发出的在途调用，且不重启已显式 Close 的客户端。
+func (c *Client) ensureAlive(ctx context.Context) (*Client, error) {
+	cur := c.current()
+	if !cur.isClosed() {
+		return cur, nil
+	}
+	c.restartMu.Lock()
+	defer c.restartMu.Unlock()
+	cur = c.current()
+	if !cur.isClosed() {
+		return cur, nil
+	}
+	c.lifecycleMu.Lock()
+	closedByUser := c.userClosed
+	c.lifecycleMu.Unlock()
+	if closedByUser || strings.TrimSpace(c.cfg.Command) == "" {
+		return nil, cur.closedError()
+	}
+	minInterval := c.restartInterval()
+	if minInterval > 0 && !c.lastRestart.IsZero() && time.Since(c.lastRestart) < minInterval {
+		return nil, fmt.Errorf("MCP server %s 已断开，距上次重启不足 %s，暂不频繁重启: %w", c.cfg.Name, minInterval, cur.closedError())
+	}
+	c.lastRestart = time.Now()
+	fresh, err := Start(ctx, c.cfg)
+	if err != nil {
+		return nil, fmt.Errorf("MCP server %s 断开后懒重启失败: %w", c.cfg.Name, err)
+	}
+	c.lifecycleMu.Lock()
+	if c.userClosed {
+		c.lifecycleMu.Unlock()
+		_ = fresh.Close()
+		return nil, cur.closedError()
+	}
+	c.active = fresh
+	c.restarts++
+	c.lifecycleMu.Unlock()
+	_ = cur.closeSelf()
+	return fresh, nil
+}
 
 func (c *Client) initialize(ctx context.Context) error {
 	params := map[string]any{
@@ -211,6 +294,10 @@ type ToolInfo struct {
 
 // ListTools 获取 MCP server 暴露的全部工具（自动处理分页）。
 func (c *Client) ListTools(ctx context.Context) ([]ToolInfo, error) {
+	target, err := c.ensureAlive(ctx)
+	if err != nil {
+		return nil, err
+	}
 	all := make([]ToolInfo, 0)
 	cursor := ""
 	for page := 0; page < 100; page++ {
@@ -218,7 +305,7 @@ func (c *Client) ListTools(ctx context.Context) ([]ToolInfo, error) {
 		if cursor != "" {
 			params = map[string]any{"cursor": cursor}
 		}
-		result, err := c.call(ctx, "tools/list", params)
+		result, err := target.call(ctx, "tools/list", params)
 		if err != nil {
 			return nil, err
 		}
@@ -262,13 +349,46 @@ type CallToolResult struct {
 
 // Text 把 MCP 返回的内容项合并成纯文本，方便回传给模型。
 func (r *CallToolResult) Text() string {
+	res := r.ToToolResult()
+	return res.Content
+}
+
+// ToToolResult 将 MCP 返回的文本与图片块一并转换为 Releaf 的 tool.Result。
+func (r *CallToolResult) ToToolResult() tool.Result {
 	parts := make([]string, 0, len(r.Content))
+	var images []llm.ImagePart
+	const maxMCPImages = 8
 	for _, item := range r.Content {
 		switch item.Type {
 		case "text":
 			if item.Text != "" {
 				parts = append(parts, item.Text)
 			}
+		case "image":
+			if len(images) >= maxMCPImages {
+				parts = append(parts, fmt.Sprintf("[超出单次图片数量上限(%d)，后续图片已省略]", maxMCPImages))
+				continue
+			}
+			raw, err := decodeBase64Flexible(item.Data)
+			if err != nil {
+				parts = append(parts, fmt.Sprintf("[MCP 图片解码失败：%v]", err))
+				continue
+			}
+			label := strings.TrimSpace(item.Name)
+			if label == "" {
+				label = fmt.Sprintf("mcp_image_%d", len(images)+1)
+			}
+			part, sizeBytes, err := llm.PrepareImage(raw, label, item.MimeType, "auto", llm.DefaultImageMaxEdge)
+			if err != nil {
+				parts = append(parts, fmt.Sprintf("[MCP 图片不可用（%s）：%v]", label, err))
+				continue
+			}
+			images = append(images, part)
+			dim := ""
+			if part.Width > 0 && part.Height > 0 {
+				dim = fmt.Sprintf("%dx%d, ", part.Width, part.Height)
+			}
+			parts = append(parts, fmt.Sprintf("[已附带图片：%s（%s%s, %d 字节）]", label, dim, part.MimeType, sizeBytes))
 		case "resource":
 			if item.Resource != nil {
 				if item.Resource.Text != "" {
@@ -301,10 +421,32 @@ func (r *CallToolResult) Text() string {
 			parts = append(parts, fmt.Sprintf("[%s 内容已省略]", desc))
 		}
 	}
-	if len(parts) == 0 && len(r.StructuredContent) > 0 {
-		return string(r.StructuredContent)
+	content := strings.Join(parts, "\n")
+	if content == "" && len(r.StructuredContent) > 0 {
+		content = string(r.StructuredContent)
 	}
-	return strings.Join(parts, "\n")
+	return tool.Result{
+		Content: content,
+		Images:  images,
+		IsError: r.IsError,
+	}
+}
+
+func decodeBase64Flexible(s string) ([]byte, error) {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "data:") {
+		if _, after, ok := strings.Cut(s, ","); ok {
+			s = after
+		}
+	}
+	s = strings.Join(strings.Fields(s), "")
+	if s == "" {
+		return nil, fmt.Errorf("图片数据为空")
+	}
+	if data, err := base64.StdEncoding.DecodeString(s); err == nil {
+		return data, nil
+	}
+	return base64.RawStdEncoding.DecodeString(s)
 }
 
 // CallTool 调用 MCP server 上的指定工具。
@@ -321,7 +463,11 @@ func (c *Client) CallTool(ctx context.Context, name string, arguments json.RawMe
 			return nil, fmt.Errorf("MCP 工具参数必须是合法 JSON: %w", err)
 		}
 	}
-	result, err := c.call(ctx, "tools/call", map[string]any{
+	target, err := c.ensureAlive(ctx)
+	if err != nil {
+		return nil, err
+	}
+	result, err := target.call(ctx, "tools/call", map[string]any{
 		"name":      name,
 		"arguments": json.RawMessage(trimmed),
 	})
@@ -550,6 +696,25 @@ func (c *Client) closedError() error {
 
 // Close 关闭 stdin 并等待子进程退出，超时后强制终止。
 func (c *Client) Close() error {
+	c.lifecycleMu.Lock()
+	c.userClosed = true
+	active := c.active
+	c.lifecycleMu.Unlock()
+	var activeErr error
+	if active != nil {
+		activeErr = active.closeSelf()
+	}
+	selfErr := c.closeSelf()
+	if selfErr != nil {
+		return selfErr
+	}
+	if activeErr != nil {
+		return activeErr
+	}
+	return nil
+}
+
+func (c *Client) closeSelf() error {
 	c.shutdownOnce.Do(func() {
 		c.shutdownErr = c.shutdown()
 	})

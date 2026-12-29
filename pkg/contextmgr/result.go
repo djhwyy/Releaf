@@ -2,61 +2,156 @@ package contextmgr
 
 import (
 	"fmt"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/djhwyy/Releaf/pkg/llm"
 )
 
-// 按字节控制单条回执；最大回读页（4000 个 Unicode 字符）也能直接进入工作视图。
+// 按 Unicode 字符数控制单条回执内联上限，避免中文因 UTF-8 3 字节/字被过早折叠；
+// load_skill 返回的是模型显式请求的规范说明，给予更宽松的内联上限，减少无意义的翻页轮次。
 const (
-	inlineResultBytes    = 32 * 1024
-	microCompactMinBytes = 2 * 1024
-	previewEdgeRunes     = 256
+	inlineResultRunes       = 24000
+	skillInlineResultRunes  = 64000
+	batchFreshResultRunes   = 36000
+	minFreshResultRunes     = 4000
+	minFreshBatchFloorCap   = 12000
+	freshTailMaxRunes       = 4000
+	microCompactMinRunes    = 2000
+	previewEdgeRunes        = 256
 )
 
+func inlineLimitForTool(name string) int {
+	if name == "load_skill" {
+		return skillInlineResultRunes
+	}
+	return inlineResultRunes
+}
+
+// exceedsRunes 以 O(1) 快路径和有界扫描判断字符数是否超过 limit，不遍历超大字符串正文。
+func exceedsRunes(s string, limit int) bool {
+	if len(s) <= limit {
+		return false
+	}
+	if len(s) > limit*utf8.UTFMax {
+		return true
+	}
+	count := 0
+	for i := 0; i < len(s); {
+		_, n := utf8.DecodeRuneInString(s[i:])
+		i += n
+		count++
+		if count > limit {
+			return true
+		}
+	}
+	return false
+}
+
 // 原文始终保存在 record.Messages，包括从旧快照恢复的记录。仅构造请求时投影。
-func visibleMessage(ref, slot int, msg *llm.Message, folded bool) *llm.Message {
+func visibleMessage(ref, slot int, msg *llm.Message, folded bool, freshBudget int) *llm.Message {
+	out := *msg
+	changed := false
 	switch msg.Role {
 	case llm.RoleUser:
-		if !folded || len(msg.Content) <= inlineResultBytes {
-			return msg
+		if folded && exceedsRunes(msg.Content, inlineResultRunes) {
+			head, _, tail, _, omittedBytes := runeHeadTail(msg.Content, previewEdgeRunes, previewEdgeRunes)
+			if omittedBytes > 0 {
+				out.Content = fmt.Sprintf(
+					"[超长用户原话已归档：%d 字节；首尾各保留 %d 字，中间省略 %d 字节]\n%s\n……（省略中间 %d 字节）……\n%s\n[按需读取完整原话：context_read({\"ref\":\"r%d\",\"offset\":0,\"limit\":16000})]",
+					len(msg.Content), previewEdgeRunes, omittedBytes,
+					head, omittedBytes, tail,
+					ref,
+				)
+				changed = true
+			}
 		}
-		head, _, tail, _, omittedBytes := runeHeadTail(msg.Content, previewEdgeRunes, previewEdgeRunes)
-		if omittedBytes <= 0 {
-			return msg
-		}
-		out := *msg
-		out.Content = fmt.Sprintf(
-			"[超长用户原话已归档：%d 字节；首尾各保留 %d 字，中间省略 %d 字节]\n%s\n……（省略中间 %d 字节）……\n%s\n[按需读取完整原话：context_read({\"ref\":\"r%d\",\"offset\":0,\"limit\":1200})]",
-			len(msg.Content), previewEdgeRunes, omittedBytes,
-			head, omittedBytes, tail,
-			ref,
-		)
-		return &out
 	case llm.RoleTool:
-		large := len(msg.Content) > inlineResultBytes
-		if !large && !(folded && len(msg.Content) > microCompactMinBytes) {
-			return msg
+		if folded && exceedsRunes(msg.Content, microCompactMinRunes) {
+			head, headCount, tail, _, omittedBytes := runeHeadTail(msg.Content, previewEdgeRunes, previewEdgeRunes)
+			if omittedBytes > 0 {
+				out.Content = fmt.Sprintf(
+					"[旧工具结果已折叠：%d 字节；首尾各保留 %d 字，中间省略 %d 字节]\n%s\n……（省略中间 %d 字节）……\n%s\n[按需读取原文：context_read({\"ref\":\"r%d\",\"result\":%d,\"offset\":%d,\"limit\":16000})；需要多段时可在同一轮并行调用]",
+					len(msg.Content), previewEdgeRunes, omittedBytes,
+					head, omittedBytes, tail,
+					ref, slot, headCount,
+				)
+				changed = true
+			}
+		} else if !folded {
+			limit := freshBudget
+			if limit <= 0 {
+				limit = inlineLimitForTool(msg.Name)
+			}
+			if exceedsRunes(msg.Content, limit) {
+				headLimit, tailLimit := freshHeadTailLimits(limit)
+				head, headCount, tail, tailCount, omittedBytes := runeHeadTail(msg.Content, headLimit, tailLimit)
+				if omittedBytes > 0 {
+					totalRunes := utf8.RuneCountInString(msg.Content)
+					omittedRunes := totalRunes - headCount - tailCount
+					suggestedLimit := min(omittedRunes, 16000)
+					if suggestedLimit <= 0 {
+						suggestedLimit = 16000
+					}
+					outline := buildOmittedOutline(msg.Content, headCount, totalRunes-tailCount)
+					middleNote := fmt.Sprintf("……（省略中间 %d 字 / %d 字节）……", omittedRunes, omittedBytes)
+					if outline != "" {
+						middleNote += "\n" + outline
+					}
+					out.Content = fmt.Sprintf(
+						"[大工具结果已归档：共 %d 字（%d 字节）；首次展示保留首部 %d 字与尾部 %d 字，省略中间 %d 字]\n%s\n%s\n%s\n[按需读取省略原文：context_read({\"ref\":\"r%d\",\"result\":%d,\"offset\":%d,\"limit\":%d})（可同轮并行读多段）；需用 python3/jq 完整分析时可 context_export 落盘到工作目录]",
+						totalRunes, len(msg.Content), headCount, tailCount, omittedRunes,
+						head, middleNote, tail,
+						ref, slot, headCount, suggestedLimit,
+					)
+					changed = true
+				}
+			}
 		}
-		head, headCount, tail, _, omittedBytes := runeHeadTail(msg.Content, previewEdgeRunes, previewEdgeRunes)
-		if omittedBytes <= 0 {
-			return msg
+	}
+	// 一级微压缩折叠旧图片：移出活跃视图的视觉载荷，保留标签提示以便按需重看。
+	if folded && len(msg.Images) > 0 {
+		labels := make([]string, 0, len(msg.Images))
+		for _, img := range msg.Images {
+			name := img.Label
+			if name == "" {
+				name = img.MimeType
+			}
+			if img.Width > 0 && img.Height > 0 {
+				labels = append(labels, fmt.Sprintf("%s(%dx%d)", name, img.Width, img.Height))
+			} else if name != "" {
+				labels = append(labels, name)
+			}
 		}
-		label := "大工具结果已归档"
-		if !large {
-			label = "旧工具结果已折叠"
+		note := fmt.Sprintf("[旧图片已折叠（共 %d 张：%s）；需要重看时可调用 view_image 或 context_edit({\"include\":[\"r%d\"]}) 恢复]", len(msg.Images), strings.Join(labels, "、"), ref)
+		if out.Content != "" {
+			out.Content += "\n" + note
+		} else {
+			out.Content = note
 		}
-		out := *msg
-		out.Content = fmt.Sprintf(
-			"[%s：%d 字节；首尾各保留 %d 字，中间省略 %d 字节]\n%s\n……（省略中间 %d 字节）……\n%s\n[按需读取原文：context_read({\"ref\":\"r%d\",\"result\":%d,\"offset\":%d,\"limit\":1200})]",
-			label, len(msg.Content), previewEdgeRunes, omittedBytes,
-			head, omittedBytes, tail,
-			ref, slot, headCount,
-		)
-		return &out
-	default:
+		out.Images = nil
+		changed = true
+	}
+	if !changed {
 		return msg
 	}
+	return &out
+}
+
+func freshHeadTailLimits(budget int) (headLimit, tailLimit int) {
+	if budget <= 2*previewEdgeRunes {
+		half := max(1, budget/2)
+		return budget - half, half
+	}
+	tailLimit = min(budget/5, freshTailMaxRunes)
+	if tailLimit < previewEdgeRunes {
+		tailLimit = previewEdgeRunes
+	}
+	headLimit = budget - tailLimit
+	if headLimit < previewEdgeRunes {
+		headLimit = previewEdgeRunes
+	}
+	return headLimit, tailLimit
 }
 
 // runeHeadTail 仅扫描首尾各若干 Unicode 字符，O(1) 复杂度，不遍历中间正文。

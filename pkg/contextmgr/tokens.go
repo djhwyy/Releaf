@@ -39,8 +39,30 @@ func EstimateTokens(messages []*llm.Message) int {
 		for _, tc := range msg.ToolCalls {
 			total += 8 + EstimateTextTokens(tc.ID) + EstimateTextTokens(tc.Function.Name) + EstimateTextTokens(tc.Function.Arguments)
 		}
+		for _, img := range msg.Images {
+			total += estimateImageTokens(img)
+		}
 	}
 	return total
+}
+
+func estimateImageTokens(img llm.ImagePart) int {
+	if img.Detail == "low" {
+		return 256
+	}
+	if img.Width <= 0 || img.Height <= 0 {
+		return 1000
+	}
+	tilesX := (img.Width + 511) / 512
+	tilesY := (img.Height + 511) / 512
+	tokens := 85 + 170*tilesX*tilesY
+	if tokens < 256 {
+		return 256
+	}
+	if tokens > 2000 {
+		return 2000
+	}
+	return tokens
 }
 
 // EstimateToolTokens 使用和自动压缩预算一致的工具定义估算口径。

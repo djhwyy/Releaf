@@ -117,7 +117,7 @@ func RegisterToolInfos(reg *tool.Registry, client *Client, serverName string, in
 			if err != nil {
 				return tool.Result{}, err
 			}
-			return tool.Result{Content: res.Text(), IsError: res.IsError}, nil
+			return res.ToToolResult(), nil
 		})
 		if opts.Deferred {
 			if err := reg.RegisterDeferred(t); err != nil {

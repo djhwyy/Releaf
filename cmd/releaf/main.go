@@ -75,6 +75,8 @@ type runtimeConfig struct {
 	requestTimeoutSec     int
 	workdir               string
 	maxTurns              int
+	subagentMaxTurns      int
+	subagentReasoning     string
 	autoCompactTokens     int
 	autoCompactKeepRecent int
 	streaming             bool
@@ -88,6 +90,9 @@ type runtimeConfig struct {
 
 func main() {
 	var flags cliFlags
+	printModel := flag.Bool("print-model", false, "输出当前配置解析出的模型名并退出，不运行任务")
+	printRuntime := flag.Bool("print-runtime", false, "输出当前模型名和单次运行轮数上限（JSON），不运行任务")
+	printCatalog := flag.Bool("print-capabilities", false, "列出当前 Skills 和 MCP 配置（JSON），不启动任务或服务")
 	flag.StringVar(&flags.configPath, "config", "", "TOML 配置文件路径（默认 ~/.releaf/config.toml；也可用 RELEAF_CONFIG 指定）")
 	flag.StringVar(&flags.baseURL, "base-url", envOr("https://api.openai.com/v1", "RELEAF_BASE_URL", "OPENAI_BASE_URL"), "OpenAI 兼容接口的 Base URL（覆盖配置文件）")
 	flag.StringVar(&flags.apiKey, "api-key", "", "API Key（覆盖配置文件，也可用 RELEAF_API_KEY 或 OPENAI_API_KEY）")
@@ -116,6 +121,28 @@ func main() {
 		os.Exit(1)
 	}
 
+	if *printModel {
+		fmt.Println(cfg.model)
+		return
+	}
+	if *printRuntime {
+		limit := cfg.maxTurns
+		if limit <= 0 {
+			limit = agent.DefaultMaxTurns
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"model": cfg.model, "maxTurns": limit}); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *printCatalog {
+		if err := printCapabilities(cfg); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	prompt := strings.Join(flag.Args(), " ")
 	if err := run(cfg, prompt); err != nil {
 		fmt.Fprintln(os.Stderr, "错误:", err)
@@ -290,6 +317,12 @@ func applyFileConfig(rc *runtimeConfig, fileCfg *config.File) error {
 	if a.MaxTurns != nil {
 		rc.maxTurns = *a.MaxTurns
 	}
+	if a.SubagentMaxTurns != nil {
+		rc.subagentMaxTurns = *a.SubagentMaxTurns
+	}
+	if v := strings.TrimSpace(a.SubagentReasoningEffort); v != "" {
+		rc.subagentReasoning = v
+	}
 	if a.AutoCompactTokens != nil {
 		rc.autoCompactTokens = *a.AutoCompactTokens
 	}
@@ -368,6 +401,7 @@ func run(cfg *runtimeConfig, prompt string) error {
 	if err != nil {
 		return err
 	}
+	defer store.Close()
 	lease, err := store.TryAcquire(cfg.sessionID)
 	if err != nil {
 		return err
@@ -409,7 +443,7 @@ func run(cfg *runtimeConfig, prompt string) error {
 		return err
 	}
 	mgr := contextmgr.New()
-	for _, t := range contextmgr.Tools(mgr) {
+	for _, t := range contextmgr.ToolsInWorkdir(mgr, absWorkdir) {
 		if err := reg.Register(t); err != nil {
 			return err
 		}
@@ -498,13 +532,23 @@ func run(cfg *runtimeConfig, prompt string) error {
 		fmt.Fprintln(os.Stderr, "[记忆] 配置的事实查询服务不可用，本地偏好仍按独立配置加载。")
 	}
 	var subagentEventSink func(agent.Event)
+	subClient := client
+	if cfg.subagentReasoning != "" && cfg.subagentReasoning != cfg.reasoningEffort {
+		subLLMCfg := llmCfg
+		subLLMCfg.ReasoningEffort = cfg.subagentReasoning
+		subClient = llm.NewOpenAIClient(subLLMCfg)
+	}
+	subMaxTurns := cfg.subagentMaxTurns
+	if subMaxTurns <= 0 {
+		subMaxTurns = min(cfg.maxTurns, subagent.DefaultSubagentMaxTurns)
+	}
 	subMgr, err := subagent.NewManager(subagent.Options{
 		Preferences: prefs, Facts: readFacts,
-		Client:                client,
+		Client:                subClient,
 		Registry:              reg,
 		SkillPrompt:           skillSet.PromptSection(),
 		Workdir:               absWorkdir,
-		MaxTurns:              cfg.maxTurns,
+		MaxTurns:              subMaxTurns,
 		AutoCompactTokens:     cfg.autoCompactTokens,
 		AutoCompactKeepRecent: cfg.autoCompactKeepRecent,
 		Streaming:             cfg.streaming,
@@ -533,9 +577,16 @@ func run(cfg *runtimeConfig, prompt string) error {
 
 	printer := &eventPrinter{out: os.Stdout, errOut: os.Stderr}
 	onEvent := func(ev agent.Event) {
+		if ev.Type == agent.EventUserMessage && ev.AgentID == "" {
+			ev.Model = cfg.model
+		}
 		// 子 Agent 的内部事件只写入会话轨迹，不直接混入主 Agent 的终端输出。
 		if ev.AgentID == "" {
 			printer.handle(ev)
+		}
+		// 流式逐字增量仅用于终端实时显示，完整正文与思考内容由 assistant_message 统一落盘，避免日志暴涨与高频写盘。
+		if ev.Type == agent.EventReasoningDelta || ev.Type == agent.EventTextDelta {
+			return
 		}
 		if err := store.AppendEvent(cfg.sessionID, ev); err != nil {
 			fmt.Fprintln(os.Stderr, "写入会话事件失败:", err)

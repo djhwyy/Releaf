@@ -1,8 +1,12 @@
 package builtin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -302,5 +306,49 @@ func TestGrepLargeFileAndOversizedSkippedNotice(t *testing.T) {
 	res = call(t, reg, "grep", map[string]any{"pattern": "NEEDLE_HERE", "path": "."})
 	if res.IsError || !strings.Contains(res.Content, "跳过了") || !strings.Contains(res.Content, "huge.log") || !strings.Contains(res.Content, "未搜索") {
 		t.Fatalf("directory grep must explicitly disclose skipped oversized files: %+v", res)
+	}
+}
+
+func TestViewImageToolResizeAndSymlinkContainment(t *testing.T) {
+	reg, dir := newTestRegistry(t)
+	// 生成一张 2400x1200 的测试 PNG，验证默认 auto 会等比缩放到长边 1600px
+	img := image.NewRGBA(image.Rect(0, 0, 2400, 1200))
+	for y := 0; y < 1200; y += 20 {
+		for x := 0; x < 2400; x += 20 {
+			img.SetRGBA(x, y, color.RGBA{R: 80, G: 140, B: 220, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "arch.png"), buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "note.txt"), []byte("not an image"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	outsideImg := filepath.Join(outside, "ext.png")
+	if err := os.WriteFile(outsideImg, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideImg, filepath.Join(dir, "escape.png")); err != nil {
+		t.Fatal(err)
+	}
+
+	res := call(t, reg, "view_image", map[string]any{"path": "arch.png"})
+	if res.IsError || len(res.Images) != 1 {
+		t.Fatalf("view_image failed: %+v", res)
+	}
+	got := res.Images[0]
+	if got.Width != 1600 || got.Height != 800 || !strings.HasPrefix(got.DataURL, "data:image/") {
+		t.Fatalf("unexpected resized image: %+v", got)
+	}
+	if r := call(t, reg, "view_image", map[string]any{"path": "note.txt"}); !r.IsError {
+		t.Fatalf("non-image file should fail: %+v", r)
+	}
+	if r := call(t, reg, "view_image", map[string]any{"path": "escape.png"}); !r.IsError {
+		t.Fatalf("symlink outside workdir should fail: %+v", r)
 	}
 }
