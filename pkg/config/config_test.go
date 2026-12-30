@@ -274,6 +274,16 @@ func TestLoadFileValidationErrors(t *testing.T) {
 			content: "[mcp_servers.fs]\ncommand = \"npx\"\ntool_timeout_sec = -1\n",
 			wantErr: "tool_timeout_sec",
 		},
+		{
+			name:    "subagent_max_depth 非正整数",
+			content: "[agent]\nsubagent_max_depth = 0\n",
+			wantErr: "subagent_max_depth",
+		},
+		{
+			name:    "subagent_max_concurrent 非正整数",
+			content: "[agent]\nsubagent_max_concurrent = 0\n",
+			wantErr: "subagent_max_concurrent",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

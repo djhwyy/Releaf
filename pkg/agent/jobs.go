@@ -157,7 +157,7 @@ func (s *jobSet) notice() string {
 
 const (
 	defaultJobWaitSeconds = 120
-	maxJobWaitSeconds     = 600
+	maxJobWaitSeconds     = 1800
 )
 
 func jobSpecs() []llm.ToolSpec {

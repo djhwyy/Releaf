@@ -16,6 +16,8 @@ api_key_env = "OPENAI_API_KEY"  # 填环境变量名，不填密钥值
 # [agent]
 # max_turns = 1000
 # subagent_max_turns = 1000        # 单个子 Agent 的最大轮数上限（省略时取 min(max_turns, 1000)）
+# subagent_max_depth = 2           # 子 Agent 最大嵌套深度（1=禁止嵌套，2=一级子 Agent 可再派叶子子 Agent）
+# subagent_max_concurrent = 6      # 单层同时运行的子 Agent 并发上限
 # subagent_reasoning_effort = "medium"  # 可选：为子 Agent 单独指定较低思考强度以提速
 # stream = true
 # auto_compact_tokens = 100000     # 自动压缩的估算 token 阈值；负数关闭，仍可主动编辑

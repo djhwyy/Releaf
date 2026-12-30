@@ -76,6 +76,8 @@ type runtimeConfig struct {
 	workdir               string
 	maxTurns              int
 	subagentMaxTurns      int
+	subagentMaxDepth      int
+	subagentMaxConcurrent int
 	subagentReasoning     string
 	autoCompactTokens     int
 	autoCompactKeepRecent int
@@ -320,6 +322,12 @@ func applyFileConfig(rc *runtimeConfig, fileCfg *config.File) error {
 	if a.SubagentMaxTurns != nil {
 		rc.subagentMaxTurns = *a.SubagentMaxTurns
 	}
+	if a.SubagentMaxDepth != nil {
+		rc.subagentMaxDepth = *a.SubagentMaxDepth
+	}
+	if a.SubagentMaxConcurrent != nil {
+		rc.subagentMaxConcurrent = *a.SubagentMaxConcurrent
+	}
 	if v := strings.TrimSpace(a.SubagentReasoningEffort); v != "" {
 		rc.subagentReasoning = v
 	}
@@ -443,6 +451,9 @@ func run(cfg *runtimeConfig, prompt string) error {
 		return err
 	}
 	mgr := contextmgr.New()
+	if blobDir, err := store.BlobDir(cfg.sessionID); err == nil {
+		mgr.SetBlobDir(blobDir)
+	}
 	for _, t := range contextmgr.ToolsInWorkdir(mgr, absWorkdir) {
 		if err := reg.Register(t); err != nil {
 			return err
@@ -549,6 +560,8 @@ func run(cfg *runtimeConfig, prompt string) error {
 		SkillPrompt:           skillSet.PromptSection(),
 		Workdir:               absWorkdir,
 		MaxTurns:              subMaxTurns,
+		MaxDepth:              cfg.subagentMaxDepth,
+		MaxConcurrent:         cfg.subagentMaxConcurrent,
 		AutoCompactTokens:     cfg.autoCompactTokens,
 		AutoCompactKeepRecent: cfg.autoCompactKeepRecent,
 		Streaming:             cfg.streaming,

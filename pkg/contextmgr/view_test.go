@@ -3,6 +3,7 @@ package contextmgr
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -217,6 +218,72 @@ func TestEditRejectsSummaryOnlyWithoutViewChange(t *testing.T) {
 	}
 	if _, err := m.Edit(Edit{Restore: 1}); err != nil {
 		t.Fatalf("restore 应允许执行: %v", err)
+	}
+}
+
+func TestContextEditSummaryDeduplicatedInProjection(t *testing.T) {
+	m := New()
+	m.AppendUser("排查项目")
+	assistant(m, "旧探索记录")
+	reg := tool.NewRegistry()
+	for _, tl := range Tools(m) {
+		if err := reg.Register(tl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	previewSummary := "PREVIEW_ONLY_MARKER:" + strings.Repeat("预演摘要正文内容。", 40)
+	longSummary := "COMMITTED_SUMMARY_ONCE:" + strings.Repeat("详细阶段结论内容。", 80)
+	argsJSON, err := json.Marshal(map[string]any{"base": "fresh", "summary": longSummary})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. preview=true 不生成独立摘要记录，投影层应保留原 summary。
+	previewArgs, _ := json.Marshal(map[string]any{"base": "fresh", "summary": previewSummary, "preview": true})
+	m.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "p1", Type: "function", Function: llm.FunctionCall{Name: "context_edit", Arguments: string(previewArgs)}}}})
+	pRes := reg.Execute(context.Background(), "context_edit", previewArgs)
+	if pRes.IsError {
+		t.Fatalf("preview failed: %+v", pRes)
+	}
+	if err := m.AppendToolResult("p1", "context_edit", pRes.Content); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(m.Messages()[2].ToolCalls[0].Function.Arguments, "PREVIEW_ONLY_MARKER") {
+		t.Fatal("preview 模式的 context_edit 不应折叠 summary 参数")
+	}
+
+	// 2. 实际提交生成独立摘要记录后，投影视图里只应在独立 [工作摘要] 消息出现 1 次。
+	m.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "e1", Type: "function", Function: llm.FunctionCall{Name: "context_edit", Arguments: string(argsJSON)}}}})
+	eRes := reg.Execute(context.Background(), "context_edit", argsJSON)
+	if eRes.IsError {
+		t.Fatalf("context_edit failed: %+v", eRes)
+	}
+	if err := m.AppendToolResult("e1", "context_edit", eRes.Content); err != nil {
+		t.Fatal(err)
+	}
+	transcript := FormatTranscript(m.Messages())
+	if count := strings.Count(transcript, "COMMITTED_SUMMARY_ONCE"); count != 1 {
+		t.Fatalf("工作视图中 summary 正文应只出现 1 次，实际 %d 次", count)
+	}
+	// 校验投影后的 arguments 仍是合法 JSON 且指向独立摘要记录。
+	var editCallArgs map[string]any
+	var foundCompact bool
+	for _, msg := range m.Messages() {
+		if len(msg.ToolCalls) == 1 && msg.ToolCalls[0].ID == "e1" {
+			if err := json.Unmarshal([]byte(msg.ToolCalls[0].Function.Arguments), &editCallArgs); err != nil {
+				t.Fatalf("折叠后的 arguments 必须是合法 JSON: %v", err)
+			}
+			if s, _ := editCallArgs["summary"].(string); strings.Contains(s, "独立摘要记录") {
+				foundCompact = true
+			}
+		}
+	}
+	if !foundCompact {
+		t.Fatalf("未在投影视图中折叠 context_edit 的 summary 参数: %+v", editCallArgs)
+	}
+	// 原始归档记录中的 arguments 必须保持完整不可变（供快照、context_read 与 UI 整理卡使用）。
+	if !strings.Contains(m.records[3].Messages[0].ToolCalls[0].Function.Arguments, "COMMITTED_SUMMARY_ONCE") {
+		t.Fatal("原始归档中的 context_edit arguments 不应被原地修改")
 	}
 }
 

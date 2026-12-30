@@ -56,6 +56,14 @@ func ValidateID(id string) error {
 func (s *Store) eventPath(id string) string { return filepath.Join(s.dir, id+".jsonl") }
 func (s *Store) statePath(id string) string { return filepath.Join(s.dir, id+".state.json") }
 
+// BlobDir 返回会话用于存放超大快照正文的外置 blob 目录路径。
+func (s *Store) BlobDir(id string) (string, error) {
+	if err := ValidateID(id); err != nil {
+		return "", err
+	}
+	return filepath.Join(s.dir, id+".blobs"), nil
+}
+
 // TryAcquire 持有同一存储目录、同一 ID 的独占锁，直到 Close 或进程退出。
 // 锁文件不删除，以免并发打开旧文件和新文件时出现两把不同的锁。
 func (s *Store) TryAcquire(id string) (io.Closer, error) {

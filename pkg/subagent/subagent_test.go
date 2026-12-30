@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/djhwyy/Releaf/pkg/agent"
 	"github.com/djhwyy/Releaf/pkg/contextmgr"
@@ -268,16 +270,13 @@ func TestDelegateTaskDirectAndToolScope(t *testing.T) {
 		}
 		parentNames = append(parentNames, s.Name)
 	}
-	for _, want := range []string{"custom_echo", "list_skills", "load_skill", "context_edit", "context_inspect", "context_read", "update_plan"} {
+	for _, want := range []string{"custom_echo", "list_skills", "load_skill", "context_edit", "context_inspect", "context_read", "update_plan", ToolNameDelegateTask} {
 		if !containsName(names, want) {
 			t.Fatalf("子 Agent 缺少工具 %q: %v", want, names)
 		}
 	}
-	if containsName(names, ToolNameDelegateTask) {
-		t.Fatalf("子 Agent 不应获得 delegate_task: %v", names)
-	}
-	if len(names) != len(parentNames)+1 {
-		t.Fatalf("子 Agent 工具数量 %d 应为父 Agent(除 delegate_task) %d + update_plan: child=%v parent=%v", len(names), len(parentNames), names, parentNames)
+	if len(names) != len(parentNames)+2 {
+		t.Fatalf("默认 MaxDepth=2 时，一级子 Agent 工具数量 %d 应为父 Agent(除 delegate_task) %d + update_plan + delegate_task: child=%v parent=%v", len(names), len(parentNames), names, parentNames)
 	}
 	// 父上下文没有被写入任务或子 Agent 消息
 	if len(parentCtx.Messages()) != 0 {
@@ -699,5 +698,340 @@ func TestSubagentSecurityPromptAndIsolatedContextExport(t *testing.T) {
 	exported, err := os.ReadFile(filepath.Join(workdir, "_work", "child_out.json"))
 	if err != nil || string(exported) != `{"child_payload":"OK_FROM_CHILD"}` {
 		t.Fatalf("子 Agent context_export 未绑定自身归档: err=%v content=%q", err, string(exported))
+	}
+}
+
+func TestNestedSubagentDepthTwoAndLeafRestriction(t *testing.T) {
+	var leafSawDelegate bool
+	var level1SawDelegate bool
+	var reviewerCalls int32
+	var leafCalls int32
+	var mu sync.Mutex
+	var seenAgentIDs []string
+
+	client := &fakeClient{respond: func(req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		sys := req.Messages[0].Content
+		hasDelegate := containsName(toolNames(req), ToolNameDelegateTask)
+		if strings.Contains(sys, "探索/调研型子 Agent") {
+			atomic.AddInt32(&leafCalls, 1)
+			if hasDelegate {
+				leafSawDelegate = true
+			}
+			return textResponse("叶子调研完成"), nil
+		}
+		if strings.Contains(sys, "审查/验证型子 Agent") {
+			if hasDelegate {
+				level1SawDelegate = true
+			}
+			if atomic.AddInt32(&reviewerCalls, 1) == 1 {
+				return &llm.ChatResponse{Message: llm.Message{
+					Role: llm.RoleAssistant,
+					ToolCalls: []llm.ToolCall{
+						{ID: "d1", Type: "function", Function: llm.FunctionCall{Name: ToolNameDelegateTask, Arguments: `{"type":"explorer","task":"查模块A"}`}},
+						{ID: "d2", Type: "function", Function: llm.FunctionCall{Name: ToolNameDelegateTask, Arguments: `{"type":"explorer","task":"查模块B"}`}},
+					},
+				}}, nil
+			}
+			return textResponse("主审汇总完毕"), nil
+		}
+		return textResponse("ok"), nil
+	}}
+
+	reg := tool.NewRegistry()
+	parentCtx := contextmgr.New()
+	mgr, err := NewManager(Options{
+		Client:   client,
+		Registry: reg,
+		Workdir:  t.TempDir(),
+		OnEvent: func(ev agent.Event) {
+			if ev.Type == agent.EventDone && ev.AgentID != "" {
+				mu.Lock()
+				seenAgentIDs = append(seenAgentIDs, ev.AgentID)
+				mu.Unlock()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Register(reg); err != nil {
+		t.Fatal(err)
+	}
+	res := reg.Execute(agent.WithContextManager(context.Background(), parentCtx), ToolNameDelegateTask, json.RawMessage(`{"type":"reviewer","task":"独立审计两模块"}`))
+	if res.IsError || !strings.Contains(res.Content, "主审汇总完毕") {
+		t.Fatalf("一级 reviewer 嵌套派发失败: %+v", res)
+	}
+	if !level1SawDelegate {
+		t.Fatal("一级子 Agent 在默认 MaxDepth=2 下应获得 delegate_task")
+	}
+	if leafSawDelegate {
+		t.Fatal("二级叶子子 Agent 不应获得 delegate_task")
+	}
+	if atomic.LoadInt32(&leafCalls) != 2 {
+		t.Fatalf("期望派发 2 个叶子 explorer，实际 %d", leafCalls)
+	}
+	if len(seenAgentIDs) != 3 {
+		t.Fatalf("期望 3 个独立子 Agent 完成事件（1 主审 + 2 叶子），实际 %v", seenAgentIDs)
+	}
+
+	// MaxDepth=1 时一级子 Agent 不应获得 delegate_task。
+	var flatChildSawDelegate bool
+	var flatReviewerPrompt string
+	flatClient := &fakeClient{respond: func(req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		flatChildSawDelegate = containsName(toolNames(req), ToolNameDelegateTask)
+		flatReviewerPrompt = req.Messages[0].Content
+		return textResponse("done"), nil
+	}}
+	flatReg := tool.NewRegistry()
+	flatMgr, err := NewManager(Options{Client: flatClient, Registry: flatReg, Workdir: t.TempDir(), MaxDepth: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = flatMgr.Register(flatReg)
+	flatRes := flatReg.Execute(agent.WithContextManager(context.Background(), parentCtx), ToolNameDelegateTask, json.RawMessage(`{"type":"reviewer","task":"扁平模式"}`))
+	if flatRes.IsError || flatChildSawDelegate {
+		t.Fatalf("MaxDepth=1 时一级子 Agent 不应获得 delegate_task: res=%+v saw=%v", flatRes, flatChildSawDelegate)
+	}
+	if strings.Contains(flatReviewerPrompt, "并行下发只读 explorer") {
+		t.Fatalf("无下发能力的 reviewer 不应看到并行派发 explorer 提示: %s", flatReviewerPrompt)
+	}
+	if !strings.Contains(mgr.systemPrompt(mgr.types[TypeReviewer], 1, true), "并行下发只读 explorer") {
+		t.Fatal("有下发能力的一级 reviewer 应包含并行派发 explorer 提示")
+	}
+	if strings.Contains(mgr.systemPrompt(mgr.types[TypeReviewer], 2, false), "并行下发只读 explorer") {
+		t.Fatal("二级叶子 reviewer 不应包含并行派发 explorer 提示")
+	}
+}
+
+func TestNestedSubagentConcurrencyLimitNoDeadlockAndCancel(t *testing.T) {
+	var activeLeaf int32
+	var maxActiveLeaf int32
+	var l1Started int32
+	allL1Ready := make(chan struct{})
+
+	client := &fakeClient{respond: func(req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		sys := req.Messages[0].Content
+		if strings.Contains(sys, "探索/调研型子 Agent") {
+			cur := atomic.AddInt32(&activeLeaf, 1)
+			for {
+				prev := atomic.LoadInt32(&maxActiveLeaf)
+				if cur <= prev || atomic.CompareAndSwapInt32(&maxActiveLeaf, prev, cur) {
+					break
+				}
+			}
+			time.Sleep(40 * time.Millisecond)
+			atomic.AddInt32(&activeLeaf, -1)
+			return textResponse("leaf ok"), nil
+		}
+		// 一级子 Agent：等两个一级子 Agent 同时进入后再各自派发 2 个叶子（验证满载 depth-1 调 depth-2 绝不死锁）。
+		if len(req.Messages) == 3 {
+			if atomic.AddInt32(&l1Started, 1) == 2 {
+				close(allL1Ready)
+			}
+			<-allL1Ready
+			return &llm.ChatResponse{Message: llm.Message{
+				Role: llm.RoleAssistant,
+				ToolCalls: []llm.ToolCall{
+					{ID: "c1", Type: "function", Function: llm.FunctionCall{Name: ToolNameDelegateTask, Arguments: `{"type":"explorer","task":"leaf-1"}`}},
+					{ID: "c2", Type: "function", Function: llm.FunctionCall{Name: ToolNameDelegateTask, Arguments: `{"type":"explorer","task":"leaf-2"}`}},
+				},
+			}}, nil
+		}
+		return textResponse("l1 done"), nil
+	}}
+
+	reg := tool.NewRegistry()
+	parentCtx := contextmgr.New()
+	mgr, err := NewManager(Options{Client: client, Registry: reg, Workdir: t.TempDir(), MaxDepth: 2, MaxConcurrent: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = mgr.Register(reg)
+
+	var wg sync.WaitGroup
+	results := make([]tool.Result, 2)
+	for idx := 0; idx < 2; idx++ {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			results[slot] = reg.Execute(agent.WithContextManager(context.Background(), parentCtx), ToolNameDelegateTask, json.RawMessage(`{"type":"reviewer","task":"并发测试"}`))
+		}(idx)
+	}
+	wg.Wait()
+	for idx, res := range results {
+		if res.IsError || !strings.Contains(res.Content, "l1 done") {
+			t.Fatalf("一级子 Agent %d 失败: %+v", idx, res)
+		}
+	}
+	if got := atomic.LoadInt32(&maxActiveLeaf); got > 2 || got < 1 {
+		t.Fatalf("叶子层最大并发应受 MaxConcurrent=2 限制且有并发执行，实际峰值=%d", got)
+	}
+	if !strings.Contains(mgr.PromptSection(), "单层最多同时运行 2 个子 Agent") || !strings.Contains(mgr.delegateSpec().Description, "单层最多同时运行 2 个子 Agent") {
+		t.Fatalf("PromptSection 与 delegate_task 描述应动态透出实际 MaxConcurrent=2: prompt=%s desc=%s", mgr.PromptSection(), mgr.delegateSpec().Description)
+	}
+
+	// 验证在并发配额队列等待时，父上下文取消会立即返回取消错误。
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	mgr.semMu.Lock()
+	mgr.sems[1] = make(chan struct{}, 1)
+	mgr.sems[1] <- struct{}{}
+	mgr.semMu.Unlock()
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+	cancelRes := reg.Execute(agent.WithContextManager(cancelCtx, parentCtx), ToolNameDelegateTask, json.RawMessage(`{"type":"explorer","task":"应立即取消"}`))
+	if !cancelRes.IsError || !strings.Contains(cancelRes.Content, "已取消") {
+		t.Fatalf("排队等待配额时取消应立即报错返回: %+v", cancelRes)
+	}
+}
+
+func extractAgentID(t *testing.T, content string) string {
+	t.Helper()
+	for _, line := range strings.Split(content, "\n") {
+		if id, ok := strings.CutPrefix(line, "agent_id: "); ok {
+			return strings.TrimSpace(id)
+		}
+	}
+	t.Fatalf("结果缺少 agent_id 行: %s", content)
+	return ""
+}
+
+func TestResumeSubagentPreservesContextAndEnforcesBoundaries(t *testing.T) {
+	var childCall int32
+	var sawPriorDetailOnFollowup bool
+	client := &fakeClient{respond: func(req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		n := atomic.AddInt32(&childCall, 1)
+		if n == 1 {
+			return &llm.ChatResponse{Message: llm.Message{
+				Role:      llm.RoleAssistant,
+				ToolCalls: []llm.ToolCall{{ID: "r1", Type: "function", Function: llm.FunctionCall{Name: "custom_echo", Arguments: `{"text":"LINE_42_SECRET_DETAIL"}`}}},
+			}}, nil
+		}
+		if n == 2 {
+			return textResponse("首轮摘要：已分析目标文件"), nil
+		}
+		if n == 3 {
+			for _, msg := range req.Messages {
+				if strings.Contains(msg.Content, "custom-ok") {
+					sawPriorDetailOnFollowup = true
+					break
+				}
+				for _, tc := range msg.ToolCalls {
+					if strings.Contains(tc.Function.Arguments, "LINE_42_SECRET_DETAIL") {
+						sawPriorDetailOnFollowup = true
+						break
+					}
+				}
+			}
+			return textResponse("补充细节：LINE_42_SECRET_DETAIL"), nil
+		}
+		return textResponse("ok"), nil
+	}}
+
+	mgr, reg, parentCtx, _ := newTestEnv(t, client, nil)
+	ctx := agent.WithContextManager(context.Background(), parentCtx)
+
+	// 1. 首轮派发应返回 agent_id。
+	first := reg.Execute(ctx, ToolNameDelegateTask, json.RawMessage(`{"type":"explorer","task":"分析文件"}`))
+	if first.IsError {
+		t.Fatalf("首轮结果异常: %+v", first)
+	}
+	firstID := extractAgentID(t, first.Content)
+	if !strings.HasPrefix(firstID, "explorer-") || !strings.HasSuffix(firstID, "-1") {
+		t.Fatalf("agent_id 格式不符合 explorer-<runTag>-1: %q", firstID)
+	}
+
+	// 2. 通过 resume_agent_id 追问应复用已有上下文，无需重调工具。
+	second := reg.Execute(ctx, ToolNameDelegateTask, json.RawMessage(fmt.Sprintf(`{"type":"explorer","resume_agent_id":%q,"task":"刚才第42行原文是什么"}`, firstID)))
+	if second.IsError || !strings.Contains(second.Content, "续聊: true") || !strings.Contains(second.Content, "LINE_42_SECRET_DETAIL") {
+		t.Fatalf("续聊结果异常: %+v", second)
+	}
+	if !sawPriorDetailOnFollowup {
+		t.Fatal("续聊子 Agent 未能看到首轮保留的工具上下文")
+	}
+
+	// 3. 校验边界：类型不匹配、与 inherit_context 同用、跨父级越权、context_recovery 均应拒绝。
+	badType := reg.Execute(ctx, ToolNameDelegateTask, json.RawMessage(fmt.Sprintf(`{"type":"reviewer","resume_agent_id":%q,"task":"追问"}`, firstID)))
+	if !badType.IsError || !strings.Contains(badType.Content, "不一致") {
+		t.Fatalf("类型不匹配应拒绝: %+v", badType)
+	}
+	badInherit := reg.Execute(ctx, ToolNameDelegateTask, json.RawMessage(fmt.Sprintf(`{"type":"explorer","resume_agent_id":%q,"inherit_context":true,"task":"追问"}`, firstID)))
+	if !badInherit.IsError || !strings.Contains(badInherit.Content, "inherit_context") {
+		t.Fatalf("与 inherit_context 同用应拒绝: %+v", badInherit)
+	}
+	wrongOwnerCtx := withAgentScope(ctx, 1, "reviewer-99")
+	badOwner := reg.Execute(wrongOwnerCtx, ToolNameDelegateTask, json.RawMessage(fmt.Sprintf(`{"type":"explorer","resume_agent_id":%q,"task":"越权追问"}`, firstID)))
+	if !badOwner.IsError || !strings.Contains(badOwner.Content, "无权续聊") {
+		t.Fatalf("跨父级越权续聊应拒绝: %+v", badOwner)
+	}
+	badRec := reg.Execute(ctx, ToolNameDelegateTask, json.RawMessage(fmt.Sprintf(`{"type":"context_recovery","resume_agent_id":%q,"task":"追问"}`, firstID)))
+	if !badRec.IsError || !strings.Contains(badRec.Content, "不支持") {
+		t.Fatalf("context_recovery 不应允许续聊: %+v", badRec)
+	}
+
+	// 3b. 模拟同一命名会话在新进程重启：新 Manager 派出的首个 explorer 不会复用旧 ID，拿旧 ID 追问应明确报错“已过期/未找到”。
+	_, restartedReg, restartedParent, _ := newTestEnv(t, &fakeClient{respond: func(req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		return textResponse("新进程 B 结果"), nil
+	}}, nil)
+	restartedCtx := agent.WithContextManager(context.Background(), restartedParent)
+	newProcFirst := restartedReg.Execute(restartedCtx, ToolNameDelegateTask, json.RawMessage(`{"type":"explorer","task":"查新配置"}`))
+	if newProcFirst.IsError {
+		t.Fatalf("新进程首轮派发失败: %+v", newProcFirst)
+	}
+	newProcID := extractAgentID(t, newProcFirst.Content)
+	if newProcID == firstID {
+		t.Fatalf("进程重启后新子 Agent 复用了旧进程 ID: %q", newProcID)
+	}
+	staleResume := restartedReg.Execute(restartedCtx, ToolNameDelegateTask, json.RawMessage(fmt.Sprintf(`{"type":"explorer","resume_agent_id":%q,"task":"追问旧配置"}`, firstID)))
+	if !staleResume.IsError || !strings.Contains(staleResume.Content, "已过期") {
+		t.Fatalf("拿旧进程 agent_id 在新进程续聊应明确报已过期，而非错连到新子 Agent: %+v", staleResume)
+	}
+
+	// 4. 校验 PromptSection 与 delegateSpec 均包含 resume_agent_id 及独立性红线提示。
+	if !strings.Contains(mgr.PromptSection(), "resume_agent_id") || !strings.Contains(mgr.PromptSection(), "严禁传 resume_agent_id") {
+		t.Fatalf("PromptSection 缺少 resume_agent_id 与独立性红线说明: %s", mgr.PromptSection())
+	}
+
+	// 5. 校验并发续聊同一子 Agent 被互斥拦截。
+	started := make(chan struct{})
+	release := make(chan struct{})
+	busyClient := &fakeClient{respond: func(req *llm.ChatRequest) (*llm.ChatResponse, error) {
+		if len(req.Messages) > 3 {
+			close(started)
+			<-release
+		}
+		return textResponse("done"), nil
+	}}
+	busyMgr, busyReg, busyParent, _ := newTestEnv(t, busyClient, nil)
+	busyCtx := agent.WithContextManager(context.Background(), busyParent)
+	initRes := busyReg.Execute(busyCtx, ToolNameDelegateTask, json.RawMessage(`{"type":"explorer","task":"init"}`))
+	if initRes.IsError {
+		t.Fatalf("init failed: %+v", initRes)
+	}
+	busyID := extractAgentID(t, initRes.Content)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = busyReg.Execute(busyCtx, ToolNameDelegateTask, json.RawMessage(fmt.Sprintf(`{"type":"explorer","resume_agent_id":%q,"task":"slow followup"}`, busyID)))
+	}()
+	<-started
+	conflict := busyReg.Execute(busyCtx, ToolNameDelegateTask, json.RawMessage(fmt.Sprintf(`{"type":"explorer","resume_agent_id":%q,"task":"concurrent followup"}`, busyID)))
+	close(release)
+	wg.Wait()
+	if !conflict.IsError || !strings.Contains(conflict.Content, "正在执行中") {
+		t.Fatalf("并发续聊同一子 Agent 应被拒绝: %+v", conflict)
+	}
+
+	// 6. 校验 LRU 容量上限不超过 maxResumableSubagents。
+	for idx := 0; idx < maxResumableSubagents+3; idx++ {
+		busyMgr.saveResumable(&resumableChild{id: fmt.Sprintf("exp-%d", idx), typeName: TypeExplorer, ctxMgr: contextmgr.New()})
+	}
+	busyMgr.resumeMu.Lock()
+	cachedCount := len(busyMgr.resumable)
+	busyMgr.resumeMu.Unlock()
+	if cachedCount > maxResumableSubagents {
+		t.Fatalf("可续聊子 Agent 缓存超过上限: got=%d max=%d", cachedCount, maxResumableSubagents)
 	}
 }

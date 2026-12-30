@@ -16,6 +16,7 @@ type record struct {
 	Messages     []*llm.Message `json:"messages"`
 	Sources      []int          `json:"sources,omitempty"`
 	FreshBudgets []int          `json:"fresh_budgets,omitempty"`
+	blobRefs     []string       `json:"-"`
 }
 
 func (r record) freshBudgetFor(slot int) int {
@@ -43,6 +44,7 @@ type Manager struct {
 	pending             []Mutation
 	threshold, overhead int // 来自当前 Agent 的系统提示和工具定义，不写入快照。
 	tokenScale          float64
+	blobDir             string
 }
 
 type Mutation struct {
@@ -233,8 +235,16 @@ func (m *Manager) projectMessages(ids []int, applyFold bool) []*llm.Message {
 	for _, id := range ids {
 		folded := applyFold && slices.Contains(m.active.Folded, id)
 		rec := m.records[id-1]
+		var editReceipt string
+		if len(rec.Messages) == 2 && rec.Messages[1] != nil && rec.Messages[1].Role == llm.RoleTool && rec.Messages[1].Name == "context_edit" {
+			editReceipt = rec.Messages[1].Content
+		}
 		for slot, msg := range rec.Messages {
-			out = append(out, visibleMessage(id, slot, msg, folded, rec.freshBudgetFor(slot)))
+			projected := visibleMessage(id, slot, msg, folded, rec.freshBudgetFor(slot))
+			if slot == 0 && editReceipt != "" {
+				projected = compactContextEditSummary(projected, editReceipt)
+			}
+			out = append(out, projected)
 		}
 	}
 	return out
@@ -272,6 +282,11 @@ func (m *Manager) CloneInherited() *Manager {
 }
 
 func (m *Manager) DrainMutations() []Mutation { out := m.pending; m.pending = nil; return out }
+
+// SetBlobDir 设置超大消息正文的外部不可变 blob 归档目录（为空时全部内联保存在快照 JSON 中）。
+func (m *Manager) SetBlobDir(dir string) {
+	m.blobDir = strings.TrimSpace(dir)
+}
 
 func (m *Manager) SetBudget(threshold, overhead int) {
 	m.threshold, m.overhead = threshold, overhead

@@ -1,7 +1,9 @@
 package contextmgr
 
 import (
+	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -99,10 +101,11 @@ func visibleMessage(ref, slot int, msg *llm.Message, folded bool, freshBudget in
 						middleNote += "\n" + outline
 					}
 					out.Content = fmt.Sprintf(
-						"[大工具结果已归档：共 %d 字（%d 字节）；首次展示保留首部 %d 字与尾部 %d 字，省略中间 %d 字]\n%s\n%s\n%s\n[按需读取省略原文：context_read({\"ref\":\"r%d\",\"result\":%d,\"offset\":%d,\"limit\":%d})（可同轮并行读多段）；需用 python3/jq 完整分析时可 context_export 落盘到工作目录]",
+						"[大工具结果已归档：共 %d 字（%d 字节）；首次展示保留首部 %d 字与尾部 %d 字，省略中间 %d 字]\n%s\n%s\n%s\n[按需读取省略原文：context_read({\"ref\":\"r%d\",\"result\":%d,\"offset\":%d,\"limit\":%d})（可同轮并行读多段）；需用 python3/jq 完整分析时可 context_export({\"ref\":\"r%d\",\"result\":%d,\"path\":\"_work/out.txt\"}) 落盘到工作目录]",
 						totalRunes, len(msg.Content), headCount, tailCount, omittedRunes,
 						head, middleNote, tail,
 						ref, slot, headCount, suggestedLimit,
+						ref, slot,
 					)
 					changed = true
 				}
@@ -138,6 +141,58 @@ func visibleMessage(ref, slot int, msg *llm.Message, folded bool, freshBudget in
 	return &out
 }
 
+// compactContextEditSummary 在视图投影层折叠已成功生成独立摘要记录的 context_edit 参数中的 summary，
+// 避免同一份摘要正文在 tool_call arguments 与紧随其后的独立 [工作摘要] 消息里重复出现两遍。
+// 原始归档记录保持不可变（不影响 context_read、快照与 UI 展示）。
+func compactContextEditSummary(msg *llm.Message, receipt string) *llm.Message {
+	if msg == nil || msg.Role != llm.RoleAssistant || len(msg.ToolCalls) != 1 || msg.ToolCalls[0].Function.Name != "context_edit" {
+		return msg
+	}
+	summaryRef := committedSummaryRef(receipt)
+	if summaryRef == "" {
+		return msg
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(msg.ToolCalls[0].Function.Arguments), &args); err != nil {
+		return msg
+	}
+	rawSummary, ok := args["summary"].(string)
+	if !ok || strings.TrimSpace(rawSummary) == "" {
+		return msg
+	}
+	placeholder := fmt.Sprintf("(正文见 %s 独立摘要记录)", summaryRef)
+	if len(rawSummary) <= len(placeholder) {
+		return msg
+	}
+	args["summary"] = placeholder
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		return msg
+	}
+	out := *msg
+	out.ToolCalls = slices.Clone(msg.ToolCalls)
+	out.ToolCalls[0].Function.Arguments = string(encoded)
+	return &out
+}
+
+func committedSummaryRef(receipt string) string {
+	const marker = " · 助手摘要（正文见独立记录）。"
+	idx := strings.Index(receipt, marker)
+	if idx < 0 {
+		return ""
+	}
+	prefix := receipt[:idx]
+	const lead = "新增："
+	pos := strings.LastIndex(prefix, lead)
+	if pos < 0 {
+		return ""
+	}
+	ref := strings.TrimSpace(prefix[pos+len(lead):])
+	if !strings.HasPrefix(ref, "r") || len(ref) < 2 {
+		return ""
+	}
+	return ref
+}
 func freshHeadTailLimits(budget int) (headLimit, tailLimit int) {
 	if budget <= 2*previewEdgeRunes {
 		half := max(1, budget/2)

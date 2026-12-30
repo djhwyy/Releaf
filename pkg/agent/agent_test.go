@@ -486,7 +486,7 @@ func TestAgentTwoStageMicroCompactBeforeLLMAndSkipReasons(t *testing.T) {
 	// 1. 一级微压缩足够降到阈值以下时，不应调用 LLM 摘要
 	mgr := contextmgr.New()
 	mgr.AppendUser("分析大日志")
-	big := "头部标志" + strings.Repeat("详细输出日志行。", 500) + "尾部标志"
+	big := "头部标志" + strings.Repeat("详细输出日志行。", 600) + "尾部标志"
 	mgr.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "c1", Function: llm.FunctionCall{Name: "bash"}}}})
 	if err := mgr.AppendToolResult("c1", "bash", big); err != nil {
 		t.Fatal(err)
@@ -508,7 +508,7 @@ func TestAgentTwoStageMicroCompactBeforeLLMAndSkipReasons(t *testing.T) {
 	}
 	ag := New(client, reg, mgr, Options{
 		SystemPrompt:          "sys",
-		AutoCompactTokens:     4200,
+		AutoCompactTokens:     5000,
 		AutoCompactKeepRecent: 1,
 		OnEvent:               func(ev Event) { events = append(events, ev) },
 	})

@@ -77,16 +77,24 @@ func TestUpdatePlanValidationAndWorkerExclusion(t *testing.T) {
 	editor := ag.planEditor()
 
 	res, err := editor.Execute(context.Background(), []byte(`{"steps":[{"step":"a","status":"in_progress"},{"step":"b","status":"in_progress"}]}`))
-	if err != nil || !res.IsError || !strings.Contains(res.Content, "最多允许 1 条") {
-		t.Fatalf("多条 in_progress 应被拒绝: res=%+v err=%v", res, err)
+	if err != nil || res.IsError || ag.plan == nil || ag.plan.Version != 1 || !strings.Contains(res.Content, "进行中 2") {
+		t.Fatalf("并行场景应允许多条 in_progress: res=%+v err=%v", res, err)
 	}
 	res, err = editor.Execute(context.Background(), []byte(`{"steps":[{"step":"a","status":"invalid"}]}`))
 	if err != nil || !res.IsError {
 		t.Fatalf("非法 status 应被拒绝: res=%+v err=%v", res, err)
 	}
 	res, err = editor.Execute(context.Background(), []byte(`{"steps":[{"step":"第一步","status":"completed"}]}`))
-	if err != nil || res.IsError || ag.plan == nil || ag.plan.Version != 1 {
+	if err != nil || res.IsError || ag.plan == nil || ag.plan.Version != 2 {
 		t.Fatalf("合法计划应保存成功: res=%+v err=%v", res, err)
+	}
+	// 缺少 steps 或误传未知字段（如 plan）不应静默清空现有计划。
+	res, err = editor.Execute(context.Background(), []byte(`{}`))
+	if err != nil || !res.IsError || !strings.Contains(res.Content, "缺少必填字段 steps") || ag.plan == nil {
+		t.Fatalf("缺少 steps 应报错且保留原计划: res=%+v err=%v plan=%+v", res, err, ag.plan)
+	}
+	if _, err = editor.Execute(context.Background(), []byte(`{"plan":[{"step":"误用字段","status":"in_progress"}]}`)); err == nil || ag.plan == nil {
+		t.Fatalf("传入未知字段 plan 应报错且保留原计划: err=%v plan=%+v", err, ag.plan)
 	}
 	res, err = editor.Execute(context.Background(), []byte(`{"steps":[]}`))
 	if err != nil || res.IsError || ag.plan != nil {
@@ -140,5 +148,27 @@ func TestUpdatePlanSameTurnCallsRunExclusively(t *testing.T) {
 	}
 	if ag.plan == nil || ag.plan.Version != 2 || len(ag.plan.Steps) != 2 || ag.plan.Steps[0].Status != "completed" {
 		t.Fatalf("同轮两次 update_plan 应串行按序生效: %+v", ag.plan)
+	}
+}
+
+func TestCompletedPlanAutoClearsOnFinish(t *testing.T) {
+	turn := 0
+	client := newFakeClient(func(_ context.Context, _ *llm.ChatRequest) (*llm.ChatResponse, error) {
+		turn++
+		if turn == 1 {
+			return &llm.ChatResponse{Message: llm.Message{
+				Role:      llm.RoleAssistant,
+				ToolCalls: []llm.ToolCall{{ID: "p1", Type: "function", Function: llm.FunctionCall{Name: planTool, Arguments: `{"steps":[{"step":"全部完成","status":"completed"}]}`}}},
+			}}, nil
+		}
+		return &llm.ChatResponse{Message: submit("任务交付")}, nil
+	})
+	ag := New(client, nil, nil, Options{MaxTurns: 4})
+	res, err := ag.Run(context.Background(), "做完自动清计划")
+	if err != nil || res.FinalText != "任务交付" {
+		t.Fatalf("运行失败: res=%+v err=%v", res, err)
+	}
+	if ag.plan != nil {
+		t.Fatalf("全部步骤 completed 且正常 finish 后应自动清理旧计划: %+v", ag.plan)
 	}
 }

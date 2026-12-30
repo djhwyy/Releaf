@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/djhwyy/Releaf/pkg/llm"
 	"github.com/djhwyy/Releaf/pkg/tool"
 )
 
@@ -34,7 +35,7 @@ func ExportTool(m *Manager, workdir string) tool.Tool {
 		Description: "将已归档的原始记录或指定工具结果全文导出到工作目录内的文件（不会修改工作视图），便于用 python3、jq、grep 等脚本分析超大 JSON 或长日志。",
 		Parameters: tool.ObjectSchema(map[string]any{
 			"ref":    tool.StringProp("记录号，例如 r18"),
-			"result": tool.IntProp("可选：回执给出的组内工具结果序号，从 1 开始；省略时导出整组转写"),
+			"result": tool.IntProp("可选：回执给出的组内工具结果序号，从 1 开始；单工具轮省略时默认导出该工具原始正文，多工具轮省略时导出整组转写"),
 			"path":   tool.StringProp("工作目录内的目标文件路径，例如 _work/tcc_conf.json"),
 		}, "ref", "path"),
 	}, func(args exportArgs) (string, error) {
@@ -63,9 +64,15 @@ func (m *Manager) exportToWorkdir(workdir string, args exportArgs) (string, erro
 		}
 		raw = msgs[slot].Content
 		sourceLabel = fmt.Sprintf("r%d 第 %d 个工具结果（%s）", args.Ref, slot, msgs[slot].Name)
+	} else if len(msgs) == 2 && msgs[1] != nil && msgs[1].Role == llm.RoleTool {
+		raw = msgs[1].Content
+		sourceLabel = fmt.Sprintf("r%d 第 1 个工具结果（%s）", args.Ref, msgs[1].Name)
 	} else {
 		raw = FormatTranscript(msgs)
 		sourceLabel = fmt.Sprintf("r%d 完整转写", args.Ref)
+		if len(msgs) > 2 {
+			sourceLabel += fmt.Sprintf("（含 %d 个工具结果；导出单条原始正文请传 result）", len(msgs)-1)
+		}
 	}
 
 	root, err := os.OpenRoot(absRoot)

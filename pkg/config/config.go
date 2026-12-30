@@ -135,6 +135,8 @@ type AgentConfig struct {
 	Workdir                 string `toml:"workdir"`
 	MaxTurns                *int   `toml:"max_turns"`
 	SubagentMaxTurns        *int   `toml:"subagent_max_turns"`
+	SubagentMaxDepth        *int   `toml:"subagent_max_depth"`
+	SubagentMaxConcurrent   *int   `toml:"subagent_max_concurrent"`
 	SubagentReasoningEffort string `toml:"subagent_reasoning_effort"`
 	AutoCompactTokens       *int   `toml:"auto_compact_tokens"`
 	AutoCompactKeepRecent   *int   `toml:"auto_compact_keep_recent"`
@@ -343,6 +345,12 @@ func (f *File) Validate() error {
 	}
 	if f.Agent.SubagentMaxTurns != nil && *f.Agent.SubagentMaxTurns <= 0 {
 		return fmt.Errorf("agent.subagent_max_turns 必须为正整数")
+	}
+	if f.Agent.SubagentMaxDepth != nil && *f.Agent.SubagentMaxDepth <= 0 {
+		return fmt.Errorf("agent.subagent_max_depth 必须为正整数")
+	}
+	if f.Agent.SubagentMaxConcurrent != nil && *f.Agent.SubagentMaxConcurrent <= 0 {
+		return fmt.Errorf("agent.subagent_max_concurrent 必须为正整数")
 	}
 	if f.Agent.AutoCompactKeepRecent != nil && *f.Agent.AutoCompactKeepRecent <= 0 {
 		return fmt.Errorf("agent.auto_compact_keep_recent 必须为正整数")

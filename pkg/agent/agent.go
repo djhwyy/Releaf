@@ -540,6 +540,9 @@ func (a *Agent) Run(ctx context.Context, userInput string) (*Result, error) {
 				a.emit(Event{Type: EventAssistantMessage, Turn: turn, Text: assistant.Content, Message: assistant.Clone()})
 			}
 			a.ctxmgr.Append(&assistant)
+			if explicitFinish && !gated && a.plan.allCompleted() {
+				a.plan = nil
+			}
 			if err := a.checkpoint(); err != nil {
 				return nil, err
 			}

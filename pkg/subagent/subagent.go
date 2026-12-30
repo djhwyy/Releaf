@@ -5,6 +5,7 @@ package subagent
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -25,6 +26,43 @@ const ToolNameDelegateTask = "delegate_task"
 // DefaultSubagentMaxTurns 是未显式配置 subagent_max_turns 时的默认子 Agent 轮数上限。
 const DefaultSubagentMaxTurns = agent.DefaultMaxTurns
 
+// DefaultSubagentMaxDepth 是未显式配置 subagent_max_depth 时的默认嵌套深度（主 Agent=0，一级=1，二级叶子=2）。
+const DefaultSubagentMaxDepth = 2
+
+// DefaultSubagentMaxConcurrent 是未显式配置 subagent_max_concurrent 时的单层并发子 Agent 上限。
+const DefaultSubagentMaxConcurrent = 6
+
+const maxResumableSubagents = 64
+
+type depthKey struct{}
+type parentAgentKey struct{}
+
+func currentDepth(ctx context.Context) int {
+	depth, _ := ctx.Value(depthKey{}).(int)
+	return depth
+}
+
+func currentParentAgentID(ctx context.Context) string {
+	id, _ := ctx.Value(parentAgentKey{}).(string)
+	return id
+}
+
+func withAgentScope(ctx context.Context, depth int, agentID string) context.Context {
+	ctx = context.WithValue(ctx, depthKey{}, depth)
+	return context.WithValue(ctx, parentAgentKey{}, agentID)
+}
+
+type resumableChild struct {
+	id          string
+	typeName    string
+	ownerID     string
+	depth       int
+	canDelegate bool
+	ctxMgr      *contextmgr.Manager
+	busy        bool
+	lastUsed    int64
+}
+
 // Options 是子 Agent 管理器的配置。
 type Options struct {
 	Preferences *preference.Store
@@ -36,6 +74,10 @@ type Options struct {
 	Workdir     string
 	// MaxTurns、AutoCompactTokens、AutoCompactKeepRecent、Streaming 透传给子 Agent 的运行选项。
 	MaxTurns              int
+	// MaxDepth 控制子 Agent 最大嵌套深度（<=0 时使用 DefaultSubagentMaxDepth=2；设为 1 禁止嵌套）。
+	MaxDepth int
+	// MaxConcurrent 控制单层同时运行的子 Agent 并发上限（<=0 时使用 DefaultSubagentMaxConcurrent=6）。
+	MaxConcurrent         int
 	AutoCompactTokens     int
 	AutoCompactKeepRecent int
 	Streaming             bool
@@ -55,13 +97,21 @@ type Manager struct {
 	skillPrompt           string
 	workdir               string
 	maxTurns              int
+	maxDepth              int
+	maxConcurrent         int
 	autoCompactTokens     int
 	autoCompactKeepRecent int
 	streaming             bool
 	onEvent               func(agent.Event)
 	types                 map[string]Type
 	typeOrder             []string
+	runTag                string
 	seq                   atomic.Int64
+	semMu                 sync.Mutex
+	sems                  map[int]chan struct{}
+	resumeMu              sync.Mutex
+	resumable             map[string]*resumableChild
+	resumeClock           int64
 }
 
 // NewManager 创建子 Agent 管理器。
@@ -79,6 +129,14 @@ func NewManager(opts Options) (*Manager, error) {
 			types = append(types, memoryType)
 		}
 	}
+	maxDepth := opts.MaxDepth
+	if maxDepth <= 0 {
+		maxDepth = DefaultSubagentMaxDepth
+	}
+	maxConcurrent := opts.MaxConcurrent
+	if maxConcurrent <= 0 {
+		maxConcurrent = DefaultSubagentMaxConcurrent
+	}
 	m := &Manager{
 		prefs: opts.Preferences, facts: opts.Facts,
 		client:                opts.Client,
@@ -86,11 +144,16 @@ func NewManager(opts Options) (*Manager, error) {
 		skillPrompt:           opts.SkillPrompt,
 		workdir:               opts.Workdir,
 		maxTurns:              opts.MaxTurns,
+		maxDepth:              maxDepth,
+		maxConcurrent:         maxConcurrent,
 		autoCompactTokens:     opts.AutoCompactTokens,
 		autoCompactKeepRecent: opts.AutoCompactKeepRecent,
 		streaming:             opts.Streaming,
 		onEvent:               opts.OnEvent,
 		types:                 make(map[string]Type, len(types)),
+		runTag:                strings.ToLower(rand.Text()[:6]),
+		sems:                  make(map[int]chan struct{}),
+		resumable:             make(map[string]*resumableChild),
 	}
 	for _, t := range types {
 		name := strings.TrimSpace(t.Name)
@@ -140,8 +203,9 @@ func (m *Manager) PromptSection() string {
 		fmt.Fprintf(&b, "- %s: %s\n", name, oneLine(t.Description))
 	}
 	b.WriteString("使用建议：在 task 中写清目标、约束、已有信息与期望输出；inherit_context=true 会复制调用前的工作视图、可检索原文和历史版本（不含未闭合的工具轮），false 则子 Agent 从空上下文开始。")
-	b.WriteString("遇到需要大量翻查文档、代码库或多条检索的独立调研子目标时，优先下发给 explorer 子 Agent（inherit_context=false），把检索过程隔离在子上下文中，主视图只保留提炼后的结论与引用。")
-	b.WriteString("若接下来没有其他独立工作可做、只想等待子 Agent 结果，直接省略 background（可在同一轮并行下发多个同步 delegate_task）；仅在准备并行推进主线任务时才使用 background=true，避免用 job_wait 反复空转轮询。")
+	b.WriteString("简单小任务直接完成，不必为了并行而拆碎；但面对跨多仓库/多模块、多份长文档或大批量独立调研、核验与独立文件撰写时，默认优先拆成互不重叠的均衡分片同轮并行下发给子 Agent（调研优先用 explorer 且 inherit_context=false），既显著压缩墙上耗时，也把检索噪声隔离在子上下文中。若分片涉及写不同文件，须先明确各自文件边界与命名/引用约定，再由你统一汇总核对跨文件一致性，绝不让多个子 Agent 并发修改同一文件。")
+	fmt.Fprintf(&b, "单层最多同时运行 %d 个子 Agent（超出自动排队），并行拆分时按不超过 %d 个均衡分片即可，既吃满并发又避免过度切碎。若接下来没有其他独立工作可做、只想等待子 Agent 结果，直接省略 background（可在同一轮并行下发多个同步 delegate_task）；仅在准备并行推进主线任务时才使用 background=true，避免用 job_wait 反复空转轮询。", m.maxConcurrent, m.maxConcurrent)
+	b.WriteString("普通子 Agent 返回的结果会附带 agent_id；若需向该子 Agent 追问执行细节或延续未竟分析，可传入 resume_agent_id 复用其已有上下文与归档（避免重头读仓或重复调用 MCP）。但涉及明确要求独立全新上下文的任务（如独立复测审计、冷启动消费试读）严禁传 resume_agent_id，必须新建子 Agent。")
 	if _, ok := m.types[TypeContextRecovery]; ok {
 		b.WriteString("\n已知 rN 只需看一小段时直接 context_read；不知道证据在哪、需多次搜索或对照历史时，派遣 context_recovery，给出问题及已知线索。此角色必须省略 inherit_context 或设为 false，只能只读查询父会话。通常保留它返回的短证据即可；需要固定原记录时由你单独调用 context_edit(include)。")
 	}
@@ -167,8 +231,8 @@ func (m *Manager) delegateSpec() tool.Spec {
 		typeNames = append(typeNames, name)
 		typeDesc = append(typeDesc, name+": "+oneLine(m.types[name].Description))
 	}
-	desc := fmt.Sprintf("把独立子任务下发给子 Agent 执行，并返回子 Agent 的最终结果。子 Agent 默认使用与主 Agent 相同的工具/skill 范围，但拥有独立上下文。可用类型：%s。",
-		strings.Join(typeNames, ", "))
+	desc := fmt.Sprintf("把独立子任务下发给子 Agent 执行，并返回子 Agent 的最终结果（附带 agent_id）。子 Agent 默认使用与主 Agent 相同的工具/skill 范围，但拥有独立上下文；可通过 resume_agent_id 续聊你直接派出的已完成子 Agent 追问细节；单层最多同时运行 %d 个子 Agent（超出自动排队）。可用类型：%s。",
+		m.maxConcurrent, strings.Join(typeNames, ", "))
 	params := tool.ObjectSchema(map[string]any{
 		"type": map[string]any{
 			"type":        "string",
@@ -177,6 +241,7 @@ func (m *Manager) delegateSpec() tool.Spec {
 		},
 		"task":            tool.StringProp("要下发的完整任务描述：目标、约束、已有信息、期望输出。子 Agent 只能看到任务文本，以及 inherit_context=true 时继承的上下文。"),
 		"inherit_context": tool.BoolProp("是否复制主 Agent 的工作视图、历史原文与版本（默认 false）。context_recovery 只按需查询父记录，必须省略或为 false。"),
+		"resume_agent_id": tool.StringProp("可选：续聊/追问本会话中你直接派出的已完成子 Agent（填上次结果中的 agent_id，如 explorer-3），复用其已有上下文与归档；不可与 inherit_context=true 同用。要求独立全新上下文的任务（如独立复测审计、冷启动消费试读）严禁传入。"),
 		"background":      tool.BoolProp("默认 false（同步等待，可同批并行发多个 delegate_task）。仅当你打算期间继续做其他独立工作时传 true，再按需 job_wait / job_result。"),
 		"max_turns":       tool.IntProp("可选：为本次子任务设置更紧的模型轮数上限（不能超过宿主配置的上限）。"),
 	}, "type", "task")
@@ -192,6 +257,7 @@ func (m *Manager) prepareDelegate(ctx context.Context, raw json.RawMessage) (too
 		Type           string `json:"type"`
 		Task           string `json:"task"`
 		InheritContext bool   `json:"inherit_context"`
+		ResumeAgentID  string `json:"resume_agent_id"`
 		Background     bool   `json:"background"`
 		MaxTurns       *int   `json:"max_turns"`
 	}
@@ -213,7 +279,11 @@ func (m *Manager) prepareDelegate(ctx context.Context, raw json.RawMessage) (too
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	resumeID := strings.TrimSpace(args.ResumeAgentID)
 	if typeName == TypeMemoryRetriever {
+		if resumeID != "" {
+			return nil, fmt.Errorf("memory_retriever 不支持通过 resume_agent_id 续聊")
+		}
 		if args.InheritContext || (m.prefs == nil && m.facts == nil) {
 			return nil, fmt.Errorf("memory_retriever 只读且不继承上下文")
 		}
@@ -236,12 +306,56 @@ func (m *Manager) prepareDelegate(ctx context.Context, raw json.RawMessage) (too
 	if recovery && (args.InheritContext || parentMgr == nil) {
 		return nil, fmt.Errorf("context_recovery 需要当前父会话；inherit_context 必须省略或为 false")
 	}
-	childCtx := contextmgr.New()
-	if args.InheritContext {
-		if parentMgr == nil {
-			return nil, fmt.Errorf("inherit_context=true 但当前工具执行上下文没有可继承的父上下文")
+	if recovery && resumeID != "" {
+		return nil, fmt.Errorf("context_recovery 不支持通过 resume_agent_id 续聊")
+	}
+	ownerID := currentParentAgentID(ctx)
+	var resumeEntry *resumableChild
+	childDepth := currentDepth(ctx) + 1
+	var canDelegate bool
+	var childCtx *contextmgr.Manager
+	var childID string
+	if resumeID != "" {
+		if args.InheritContext {
+			return nil, fmt.Errorf("续聊已有子 Agent（resume_agent_id）时不能同时设置 inherit_context=true")
 		}
-		childCtx = parentMgr.CloneInherited()
+		m.resumeMu.Lock()
+		entry := m.resumable[resumeID]
+		if entry == nil {
+			m.resumeMu.Unlock()
+			return nil, fmt.Errorf("未找到可续聊的子 Agent %q（已过期或属于上一运行进程；仅支持续聊当前运行进程中近期由你直接派出的已完成子 Agent）", resumeID)
+		}
+		if entry.ownerID != ownerID {
+			m.resumeMu.Unlock()
+			return nil, fmt.Errorf("无权续聊子 Agent %q：只能续聊由当前上下文直接派出的已完成子 Agent", resumeID)
+		}
+		if entry.typeName != typeName {
+			m.resumeMu.Unlock()
+			return nil, fmt.Errorf("resume_agent_id %q 的类型为 %s，与传入 type=%s 不一致", resumeID, entry.typeName, typeName)
+		}
+		if entry.busy {
+			m.resumeMu.Unlock()
+			return nil, fmt.Errorf("子 Agent %q 正在执行中，不能并发续聊", resumeID)
+		}
+		resumeEntry = entry
+		childDepth = entry.depth
+		canDelegate = entry.canDelegate
+		childCtx = entry.ctxMgr
+		childID = entry.id
+		m.resumeMu.Unlock()
+	} else {
+		if childDepth > m.maxDepth {
+			return nil, fmt.Errorf("子 Agent 嵌套深度已达上限（%d 层），请直接完成当前子任务", m.maxDepth)
+		}
+		canDelegate = !recovery && childDepth < m.maxDepth
+		childCtx = contextmgr.New()
+		if args.InheritContext {
+			if parentMgr == nil {
+				return nil, fmt.Errorf("inherit_context=true 但当前工具执行上下文没有可继承的父上下文")
+			}
+			childCtx = parentMgr.CloneInherited()
+		}
+		childID = fmt.Sprintf("%s-%s-%d", typeName, m.runTag, m.seq.Add(1))
 	}
 	var childTools *tool.Registry
 	if recovery {
@@ -256,13 +370,12 @@ func (m *Manager) prepareDelegate(ctx context.Context, raw json.RawMessage) (too
 		}
 	} else {
 		var err error
-		childTools, err = m.buildChildRegistry(childCtx)
+		childTools, err = m.buildChildRegistry(childCtx, canDelegate)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	childID := fmt.Sprintf("%s-%d", typeName, m.seq.Add(1))
 	childMaxTurns := m.maxTurns
 	if childMaxTurns <= 0 {
 		childMaxTurns = DefaultSubagentMaxTurns
@@ -271,6 +384,31 @@ func (m *Manager) prepareDelegate(ctx context.Context, raw json.RawMessage) (too
 		childMaxTurns = *args.MaxTurns
 	}
 	return func(ctx context.Context) (tool.Result, error) {
+		if resumeEntry != nil {
+			m.resumeMu.Lock()
+			if m.resumable[resumeEntry.id] != resumeEntry {
+				m.resumeMu.Unlock()
+				return tool.Result{}, fmt.Errorf("子 Agent %q 已过期淘汰，无法续聊", resumeEntry.id)
+			}
+			if resumeEntry.busy {
+				m.resumeMu.Unlock()
+				return tool.Result{}, fmt.Errorf("子 Agent %q 正在执行中，不能并发续聊", resumeEntry.id)
+			}
+			resumeEntry.busy = true
+			m.resumeMu.Unlock()
+			defer func() {
+				m.resumeMu.Lock()
+				resumeEntry.busy = false
+				m.resumeClock++
+				resumeEntry.lastUsed = m.resumeClock
+				m.resumeMu.Unlock()
+			}()
+		}
+		release, err := m.acquireSlot(ctx, childDepth)
+		if err != nil {
+			return tool.Result{}, err
+		}
+		defer release()
 		onEvent := func(ev agent.Event) {
 			activity := ""
 			switch ev.Type {
@@ -292,7 +430,7 @@ func (m *Manager) prepareDelegate(ctx context.Context, raw json.RawMessage) (too
 		child := agent.New(m.client, childTools, childCtx, agent.Options{
 			Worker:                true,
 			EnablePlan:            !recovery,
-			SystemPrompt:          m.systemPrompt(typ),
+			SystemPrompt:          m.systemPrompt(typ, childDepth, canDelegate),
 			MaxTurns:              childMaxTurns,
 			AutoCompactTokens:     m.autoCompactTokens,
 			AutoCompactKeepRecent: m.autoCompactKeepRecent,
@@ -300,7 +438,11 @@ func (m *Manager) prepareDelegate(ctx context.Context, raw json.RawMessage) (too
 			OnEvent:               onEvent,
 		})
 
-		res, runErr := child.Run(ctx, buildTaskInput(typeName, task, args.InheritContext))
+		input := buildTaskInput(typeName, task, args.InheritContext)
+		if resumeEntry != nil {
+			input = buildFollowupInput(task)
+		}
+		res, runErr := child.Run(withAgentScope(ctx, childDepth, childID), input)
 		if runErr != nil {
 			if res != nil {
 				content := fmt.Sprintf("[子 Agent 执行失败]\n类型: %s\n继承上下文: %t\n轮数: %d\n错误: %v\n结果:\n%s",
@@ -309,11 +451,64 @@ func (m *Manager) prepareDelegate(ctx context.Context, raw json.RawMessage) (too
 			}
 			return tool.Result{}, fmt.Errorf("子 Agent 执行失败: %w", runErr)
 		}
-		return tool.TextResult(formatChildResult(typeName, args.InheritContext, res)), nil
+		if !recovery && resumeEntry == nil {
+			m.saveResumable(&resumableChild{
+				id:          childID,
+				typeName:    typeName,
+				ownerID:     ownerID,
+				depth:       childDepth,
+				canDelegate: canDelegate,
+				ctxMgr:      childCtx,
+			})
+		}
+		return tool.TextResult(formatChildResult(childID, typeName, args.InheritContext, resumeEntry != nil, res)), nil
 	}, nil
 }
 
-func (m *Manager) buildChildRegistry(childCtx *contextmgr.Manager) (*tool.Registry, error) {
+func (m *Manager) saveResumable(entry *resumableChild) {
+	m.resumeMu.Lock()
+	defer m.resumeMu.Unlock()
+	if m.resumable == nil {
+		m.resumable = make(map[string]*resumableChild)
+	}
+	m.resumeClock++
+	entry.lastUsed = m.resumeClock
+	if len(m.resumable) >= maxResumableSubagents {
+		var oldestID string
+		var oldestTime int64
+		for id, item := range m.resumable {
+			if item.busy {
+				continue
+			}
+			if oldestID == "" || item.lastUsed < oldestTime {
+				oldestID = id
+				oldestTime = item.lastUsed
+			}
+		}
+		if oldestID != "" {
+			delete(m.resumable, oldestID)
+		}
+	}
+	m.resumable[entry.id] = entry
+}
+
+func (m *Manager) acquireSlot(ctx context.Context, depth int) (func(), error) {
+	m.semMu.Lock()
+	sem := m.sems[depth]
+	if sem == nil {
+		sem = make(chan struct{}, m.maxConcurrent)
+		m.sems[depth] = sem
+	}
+	m.semMu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("等待子 Agent 并发配额时已取消: %w", ctx.Err())
+	}
+}
+
+func (m *Manager) buildChildRegistry(childCtx *contextmgr.Manager, canDelegate bool) (*tool.Registry, error) {
 	contextNames := make(map[string]bool)
 	for _, name := range contextmgr.ToolNames() {
 		contextNames[name] = true
@@ -342,10 +537,15 @@ func (m *Manager) buildChildRegistry(childCtx *contextmgr.Manager) (*tool.Regist
 			}
 		}
 	}
+	if canDelegate {
+		if err := m.Register(child); err != nil {
+			return nil, fmt.Errorf("注册嵌套 %s 失败: %w", ToolNameDelegateTask, err)
+		}
+	}
 	return child, nil
 }
 
-func (m *Manager) systemPrompt(t Type) string {
+func (m *Manager) systemPrompt(t Type, depth int, canDelegate bool) string {
 	if t.Name == TypeContextRecovery {
 		return t.SystemPrompt
 	}
@@ -361,10 +561,22 @@ func (m *Manager) systemPrompt(t Type) string {
 	b.WriteString("- 文件与搜索工具（read_file、write_file、edit_file、list_files、glob、grep、view_image、context_export）仅限工作目录内路径；Skill 正文及 references/ 文档通过 load_skill（或 context_read）读取，不要用 read_file 访问技能绝对路径，也不要用 bash ls/find 探测技能目录。\n")
 	b.WriteString("- 除非任务明确指定外部路径，禁止通过 bash 扫描主目录 ~、根目录 /、~/.releaf/sessions 或其他会话工作区，禁止读取/复制工作区外的历史任务产物与会话日志，禁止使用 security 或 git credential 探测系统钥匙串或本地凭据。\n")
 	b.WriteString("- 执行 git、ssh 等远端命令时保持非交互（如 GIT_TERMINAL_PROMPT=0、BatchMode=yes）；遇到明确的认证或权限拒绝核实一次即可，不要反复换参数试探。\n")
-	b.WriteString("- 不要尝试再次下发子 Agent（你不会获得 delegate_task 工具）。\n")
+	if canDelegate {
+		fmt.Fprintf(&b, "- 当前为第 %d/%d 层子 Agent，可用 delegate_task 将大批量独立只读检索或分片核验并行下发给下级子 Agent（到达第 %d 层后不可再嵌套，单层最多同时运行 %d 个）；最终结论与文件写入由你统一收口，避免多个下级并发修改同一文件。\n", depth, m.maxDepth, m.maxDepth, m.maxConcurrent)
+		if t.Name == TypeReviewer {
+			fmt.Fprintf(&b, "- 面对跨多个模块/仓库或大批量独立断言的审查核验时，优先先盘点待核查清单，再按模块/来源拆成不超过 %d 个独立分片、同轮并行下发只读 explorer 子 Agent 回查原始证据（要求返回精确位置与原文摘录），再由你复核关键边界并统一汇总裁决，避免自己单线程串行跑上百轮。\n", m.maxConcurrent)
+		}
+	} else {
+		b.WriteString("- 不要尝试再次下发子 Agent（你不会获得 delegate_task 工具）。\n")
+	}
 	b.WriteString("- 主 Agent 只会看到你的最终回复，请返回自包含、简洁、可验证的结果。\n")
 	b.WriteString("\n## 上下文自我管理\n")
 	b.WriteString(contextmgr.Guidance + "\n")
+	if canDelegate {
+		b.WriteString("\n")
+		b.WriteString(m.PromptSection())
+		b.WriteString("\n")
+	}
 	if skillPrompt := strings.TrimSpace(m.skillPrompt); skillPrompt != "" {
 		b.WriteString("\n")
 		b.WriteString(skillPrompt)
@@ -391,12 +603,28 @@ func buildTaskInput(typeName, task string, inherit bool) string {
 	return b.String()
 }
 
-func formatChildResult(typeName string, inherit bool, res *agent.Result) string {
+func buildFollowupInput(task string) string {
+	var b strings.Builder
+	b.WriteString("[上级 Agent 追问/续派]\n")
+	b.WriteString(strings.TrimSpace(task))
+	b.WriteString("\n\n请基于你已有的上下文与归档继续核实或补充回答，并直接返回自包含、简洁、可验证的结果。")
+	return b.String()
+}
+
+func formatChildResult(childID, typeName string, inherit, resumed bool, res *agent.Result) string {
+	idLine := ""
+	if childID != "" && typeName != TypeContextRecovery {
+		idLine = fmt.Sprintf("agent_id: %s\n", childID)
+	}
 	if res == nil {
-		return fmt.Sprintf("[子 Agent 结果]\n类型: %s\n继承上下文: %t\n结果: （无结果）", typeName, inherit)
+		return fmt.Sprintf("[子 Agent 结果]\n%s类型: %s\n继承上下文: %t\n结果: （无结果）", idLine, typeName, inherit)
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "[子 Agent 结果]\n类型: %s\n继承上下文: %t\n轮数: %d\n", typeName, inherit, res.Turns)
+	fmt.Fprintf(&b, "[子 Agent 结果]\n%s类型: %s\n继承上下文: %t\n", idLine, typeName, inherit)
+	if resumed {
+		b.WriteString("续聊: true\n")
+	}
+	fmt.Fprintf(&b, "轮数: %d\n", res.Turns)
 	if res.Usage.TotalTokens > 0 || res.Usage.PromptTokens > 0 || res.Usage.CompletionTokens > 0 {
 		fmt.Fprintf(&b, "tokens: prompt=%d completion=%d total=%d\n", res.Usage.PromptTokens, res.Usage.CompletionTokens, res.Usage.TotalTokens)
 	}
