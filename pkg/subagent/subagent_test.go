@@ -890,6 +890,9 @@ func extractAgentID(t *testing.T, content string) string {
 	t.Helper()
 	for _, line := range strings.Split(content, "\n") {
 		if id, ok := strings.CutPrefix(line, "agent_id: "); ok {
+			if before, _, cut := strings.Cut(id, "（"); cut {
+				id = before
+			}
 			return strings.TrimSpace(id)
 		}
 	}
@@ -988,9 +991,9 @@ func TestResumeSubagentPreservesContextAndEnforcesBoundaries(t *testing.T) {
 		t.Fatalf("拿旧进程 agent_id 在新进程续聊应明确报已过期，而非错连到新子 Agent: %+v", staleResume)
 	}
 
-	// 4. 校验 PromptSection 与 delegateSpec 均包含 resume_agent_id 及独立性红线提示。
-	if !strings.Contains(mgr.PromptSection(), "resume_agent_id") || !strings.Contains(mgr.PromptSection(), "严禁传 resume_agent_id") {
-		t.Fatalf("PromptSection 缺少 resume_agent_id 与独立性红线说明: %s", mgr.PromptSection())
+	// 4. 校验 PromptSection 包含优先复用与独立隔离边界说明。
+	if !strings.Contains(mgr.PromptSection(), "优先传入 resume_agent_id") || !strings.Contains(mgr.PromptSection(), "全新独立上下文") {
+		t.Fatalf("PromptSection 缺少 resume_agent_id 复用引导与独立隔离说明: %s", mgr.PromptSection())
 	}
 
 	// 5. 校验并发续聊同一子 Agent 被互斥拦截。

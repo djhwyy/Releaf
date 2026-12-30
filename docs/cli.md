@@ -183,7 +183,7 @@ jq -c 'select(.usage != null and .type != "done") | {turn, type, duration_ms, pr
 - `subagent_max_depth`：最大嵌套深度，默认 `2`（主 Agent 为第 0 层，一级子 Agent 为第 1 层可再派叶子，二级叶子不再拥有 `delegate_task`）。设为 `1` 可切回扁平模式；`context_recovery` 与 `memory_retriever` 永不允许嵌套。
 - `subagent_max_concurrent`：单层同时运行的子 Agent 并发上限，默认 `6`（按层独立信号量防死锁，超出自动排队并响应取消）。
 - `subagent_reasoning_effort`：可选为子 Agent 单独指定较低思考强度（如 `"medium"`），兼顾主 Agent 规划质量与子 Agent 并行速度。
-- **续聊追问（`resume_agent_id`）**：普通子 Agent 结果会返回带运行前缀的 `agent_id`（如 `explorer-k4m9x2-1`），同一次运行内直接父级可通过 `resume_agent_id` 追问细节、复用其上下文与 KV Cache（进程内 LRU 保留最近 64 个，跨进程重启自动隔离不撞号；要求独立新上下文的复测审计与试读不应复用）。
+- **续聊追问（`resume_agent_id`）**：普通子 Agent 结果会返回带运行前缀的 `agent_id`（如 `explorer-k4m9x2-1`），同一次运行内直接父级可通过 `resume_agent_id` 追问细节、复用其上下文与 KV Cache（进程内 LRU 保留最近 64 个，跨进程重启自动隔离不撞号；要求全新独立上下文的隔离验证不应复用）。
 
 ## 参数速查
 

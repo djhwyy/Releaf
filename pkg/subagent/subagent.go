@@ -205,7 +205,7 @@ func (m *Manager) PromptSection() string {
 	b.WriteString("使用建议：在 task 中写清目标、约束、已有信息与期望输出；inherit_context=true 会复制调用前的工作视图、可检索原文和历史版本（不含未闭合的工具轮），false 则子 Agent 从空上下文开始。")
 	b.WriteString("简单小任务直接完成，不必为了并行而拆碎；但面对跨多仓库/多模块、多份长文档或大批量独立调研、核验与独立文件撰写时，默认优先拆成互不重叠的均衡分片同轮并行下发给子 Agent（调研优先用 explorer 且 inherit_context=false），既显著压缩墙上耗时，也把检索噪声隔离在子上下文中。若分片涉及写不同文件，须先明确各自文件边界与命名/引用约定，再由你统一汇总核对跨文件一致性，绝不让多个子 Agent 并发修改同一文件。")
 	fmt.Fprintf(&b, "单层最多同时运行 %d 个子 Agent（超出自动排队），并行拆分时按不超过 %d 个均衡分片即可，既吃满并发又避免过度切碎。若接下来没有其他独立工作可做、只想等待子 Agent 结果，直接省略 background（可在同一轮并行下发多个同步 delegate_task）；仅在准备并行推进主线任务时才使用 background=true，避免用 job_wait 反复空转轮询。", m.maxConcurrent, m.maxConcurrent)
-	b.WriteString("普通子 Agent 返回的结果会附带 agent_id；若需向该子 Agent 追问执行细节或延续未竟分析，可传入 resume_agent_id 复用其已有上下文与归档（避免重头读仓或重复调用 MCP）。但涉及明确要求独立全新上下文的任务（如独立复测审计、冷启动消费试读）严禁传 resume_agent_id，必须新建子 Agent。")
+	b.WriteString("普通子 Agent 返回的结果会附带 agent_id；若需向刚处理过同一资料、文件或模块的子 Agent 追问遗漏细节或延续分析，优先传入 resume_agent_id 复用其已有上下文与归档，避免重复拉取或重查相同内容。仅当任务明确要求在全新独立上下文中验证（如独立审查或无先验背景的隔离测试）时，才必须新建子 Agent 而不传 resume_agent_id。")
 	if _, ok := m.types[TypeContextRecovery]; ok {
 		b.WriteString("\n已知 rN 只需看一小段时直接 context_read；不知道证据在哪、需多次搜索或对照历史时，派遣 context_recovery，给出问题及已知线索。此角色必须省略 inherit_context 或设为 false，只能只读查询父会话。通常保留它返回的短证据即可；需要固定原记录时由你单独调用 context_edit(include)。")
 	}
@@ -241,7 +241,7 @@ func (m *Manager) delegateSpec() tool.Spec {
 		},
 		"task":            tool.StringProp("要下发的完整任务描述：目标、约束、已有信息、期望输出。子 Agent 只能看到任务文本，以及 inherit_context=true 时继承的上下文。"),
 		"inherit_context": tool.BoolProp("是否复制主 Agent 的工作视图、历史原文与版本（默认 false）。context_recovery 只按需查询父记录，必须省略或为 false。"),
-		"resume_agent_id": tool.StringProp("可选：续聊/追问本会话中你直接派出的已完成子 Agent（填上次结果中的 agent_id，如 explorer-3），复用其已有上下文与归档；不可与 inherit_context=true 同用。要求独立全新上下文的任务（如独立复测审计、冷启动消费试读）严禁传入。"),
+		"resume_agent_id": tool.StringProp("可选：向当前运行中你直接派出的已完成子 Agent 追问同一资料或任务的遗漏细节（填上次结果中的 agent_id），优先复用其上下文与归档；不可与 inherit_context=true 同用。仅在需要全新独立上下文做隔离验证时不要传入。"),
 		"background":      tool.BoolProp("默认 false（同步等待，可同批并行发多个 delegate_task）。仅当你打算期间继续做其他独立工作时传 true，再按需 job_wait / job_result。"),
 		"max_turns":       tool.IntProp("可选：为本次子任务设置更紧的模型轮数上限（不能超过宿主配置的上限）。"),
 	}, "type", "task")
@@ -614,7 +614,7 @@ func buildFollowupInput(task string) string {
 func formatChildResult(childID, typeName string, inherit, resumed bool, res *agent.Result) string {
 	idLine := ""
 	if childID != "" && typeName != TypeContextRecovery {
-		idLine = fmt.Sprintf("agent_id: %s\n", childID)
+		idLine = fmt.Sprintf("agent_id: %s（追问细节或延续分析可传 resume_agent_id 复用）\n", childID)
 	}
 	if res == nil {
 		return fmt.Sprintf("[子 Agent 结果]\n%s类型: %s\n继承上下文: %t\n结果: （无结果）", idLine, typeName, inherit)
