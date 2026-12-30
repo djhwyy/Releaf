@@ -2,7 +2,7 @@
 
 **原文留存，按需翻页。**
 
-Releaf 是一个用 Go 编写的轻量级本地 Agent Harness（仅 3 个直接第三方依赖）。在集成主流 Agent Harness 能力（双协议 LLM、并行工具、Skills、MCP、子 Agent、后台任务、跨会话记忆、独立验收）的基础上，它把**“让模型自己管理工作上下文”**做成了一等公民：原始记录永久不可变归档，模型随时可以编辑下一轮的工作视图，把已证伪的方向或噪声移出视野，需要时仍能按稳定引用 `rN` 精准回读原文。
+Releaf 是一个用 Go 编写的轻量级本地 Agent Harness（仅 3 个直接第三方依赖）。在集成主流 Agent Harness 能力（双协议 LLM、并行工具、多模态看图、Skills、MCP、嵌套与可续聊子 Agent、任务计划板、后台任务、跨会话记忆、独立验收）的基础上，它把**“让模型自己管理工作上下文”**做成了一等公民：原始记录永久不可变归档，模型随时可以编辑下一轮的工作视图，把已证伪的方向或噪声移出视野，需要时仍能按稳定引用 `rN` 精准回读或导出原文。
 
 例如，模型刚查完一份旧配置，你告诉它“以发布版本为准”。它可以记下旧配置为什么失效，将旧正文移出视图，再用新版本继续核查。如果后来需要解释两个版本的差异，旧记录仍在。是否整理、保留哪些证据，由模型按任务判断。
 
@@ -11,17 +11,19 @@ Releaf 是一个用 Go 编写的轻量级本地 Agent Harness（仅 3 个直接�
 | 维度 | 常见覆盖式压缩 / 滑动窗口 | Releaf（不可变归档 + 自主视图） |
 |---|---|---|
 | **整理时机** | 只能等撞到 token 阈值被动触发 | 模型可在换方向、假设被证伪或切换阶段时**主动 `context_edit`**，也保留两级自动压缩兜底 |
-| **原文留存** | 被压缩掉的旧消息和报错细节永久丢失 | 全部记录按 `r1..rN` 不可变留存；移出视图或折叠后仍可 `context_read` / `context_recovery` 回读原文 |
+| **超大回执展示** | 粗暴截断或一超阈值立刻压成小卡片 | **新/旧结果双策略**：首次展示按冻结批预算注水分配保留首尾正文 + Markdown/JSON 大纲；旧结果交 `MicroCompact` 折回首尾 256 字 |
+| **原文留存与分析** | 被压缩掉的旧消息和报错细节永久丢失 | 全部记录按 `r1..rN` 不可变留存；可 `context_read` 分页、`context_recovery` 隔离检索，或 `context_export` 落盘用脚本精确分析 |
 | **安全与可逆** | 切错位置容易拆散工具调用与回执，无法撤销 | 工具调用与全部回执成组不可拆；用户原话受保护；支持 `preview` 预演与 `restore="vN"` 随时回退 |
-| **KV Cache 友好** | 动态状态混入头部或频繁全量重写前缀 | 系统提示词严格静态，每轮动态观测放独立尾部瞬时消息，单轮 `cached_tokens` 落盘可观测 |
+| **KV Cache 友好** | 动态状态混入头部或频繁全量重写前缀 | 系统提示词严格静态，动态观测与计划板放独立尾部瞬时消息，提交后的 `context_edit` 摘要投影自动去重，单轮 `cached_tokens` 落盘可观测 |
 
 ```mermaid
 flowchart LR
-    Loop["Agent 主循环<br/>Chat/Responses · 并行工具 · 强制 finish"] <--> View["工作视图 active view<br/>引用列表 · Pins · Folded · 版本栈 v1..vN"]
-    View --> Archive["不可变归档 records (r1..rN)<br/>工具组原子成对 · 用户原话受保护"]
-    Loop --> Tools["内置与扩展能力<br/>glob/grep/文件/bash · Skills · MCP · 跨会话记忆"]
-    Archive --> Recovery["只读 context_recovery 子 Agent<br/>隔离搜索过程，只返 rN 与短摘录"]
-    View --> Store["会话持久化 & 独立审查<br/>.state.json · .jsonl · independent_review"]
+    Loop["Agent 主循环<br/>Chat/Responses · 并行工具 · update_plan · 强制 finish"] <--> View["工作视图 active view<br/>双策略投影 · 大纲 · Pins/Folded · 版本栈 v1..vN"]
+    View --> Archive["不可变归档 records (r1..rN)<br/>工具组原子成对 · 超 256KiB 外置 .blobs"]
+    Loop --> Tools["内置与扩展能力<br/>文件/搜索/看图/bash · Skills · MCP · 跨会话记忆"]
+    Loop --> Sub["多 Agent 编排<br/>2 层有界嵌套 · 分层并发 · resume_agent_id 续聊"]
+    Archive --> Recovery["只读回查与落盘<br/>context_read · context_export · context_recovery"]
+    View --> Store["持久化、验收与可视化<br/>.state.json · .blobs · .jsonl · Releaf-UI · independent_review"]
 ```
 
 ## 运行效果示意
@@ -90,18 +92,35 @@ cp -n config.example.toml ~/.releaf/config.toml  # 不覆盖已有文件
 
 | 模型要做什么 | Releaf 提供的能力 |
 |---|---|
-| **换方向或清理干扰内容** | `context_edit` 原子编辑下一轮工作视图，支持 `base="fresh"`、`include` 固定、`exclude` 移出、`unpin` 解除固定、`preview` 预览、`restore="vN"` 回退。用户原话始终受保护。 |
-| **精准查证一句历史或大回执** | `context_inspect` 按关键词和 `status`（`visible`/`archived`/`pinned`）搜索，直接返回 `rN`、命中的 `result` 序号、字符 `offset` 与上下文片段；`context_read` 按引用分页读取原文。超过 32 KiB 的大回执默认首尾各留 256 字预览，不丢尾部报错。 |
+| **换方向或清理干扰内容** | `context_edit` 原子编辑下一轮工作视图，支持 `base="fresh"`、`include` 固定、`exclude` 移出、`unpin` 解除固定、`preview` 预览、`restore="vN"` 回退。用户原话自动保护跳过；拒绝仅写 `summary` 的空编辑；已提交摘要在投影层自动去重不占双份 token。 |
+| **处理超大工具回执** | **新/旧双策略投影**：首次展示在工具组闭合瞬间按剩余预算冻结配额（单条上限 24,000 字，同批普通结果共享 36,000 字注水分配，`load_skill` 豁免 64,000 字），按 80%/20% 保留首尾正文并在省略区附 **Markdown 标题大纲（含精确 `offset`）或 JSON 顶层结构索引**；进入历史后由 `MicroCompact` 统一折回首尾各 256 字。 |
+| **精准查证或脚本分析归档** | `context_inspect` 按关键词与 `status`（`visible`/`archived`/`pinned`）检索，返回 `rN`、`result` 与 `offset`；`context_read` 按页读取原文（单次最多 16,000 字）；遇到超大 JSON/日志需用 `python3`/`jq` 统计时，用 `context_export` 安全落盘到工作目录内再分析。 |
 | **跨多条归档记录找证据** | 派遣只读 `context_recovery` 子 Agent 查询父会话归档，只返回 `rN` 引用和短摘录，把繁杂搜索过程隔绝在父视图之外。 |
-| **工作视图接近预算** | **两级自动压缩**：一级零模型调用微压缩（`micro_compact`）先将较早未固定的大回执折为首尾预览；仍超阈值再触发二级摘要，喂给摘要模型只读用户目标/纠正与 `rN` 编号，生成带引用的 `[工作摘要]`。 |
+| **工作视图接近预算** | **两级自动压缩**：一级零模型调用微压缩（`micro_compact`）先将较早未固定的大回执与旧图片折为轻量预览；仍未压回 75% 低水位再触发二级摘要，喂给摘要模型只读用户目标/纠正与 `rN` 编号，生成带引用的 `[工作摘要]`。 |
+| **轻量化快照持久化** | `>= 256 KiB` 的不可变大回执自动按 SHA-256 外置到 `<ID>.blobs/`，主快照 `.state.json` 保持轻量，每轮检查点零重复写盘。 |
 
-## 主流 Harness 能力一览
+## 核心能力一览
 
-- **双协议与可观测性**：支持 OpenAI Chat Completions 与 Responses API，流式输出自动带 `stream_options.include_usage`（遇旧网关 400 自动降级），按单轮记录 `PromptTokens`、`CachedTokens`、`CompletionTokens` 与耗时，并基于真实 `PromptTokens` 自动校准本地估算。
-- **文件与只读搜索工具**：内置 `read_file`、`write_file`、`edit_file`、`list_files`、`glob`、`grep`、`bash`（支持进程组超时取消与 512 KiB 首尾保留捕获）；同一轮普通工具默认并行执行，`context_edit` 强制独占整轮。
-- **按需加载的 Skills 与 MCP**：支持 `SKILL.md` 渐进式披露；支持多 stdio MCP server **并发启动并按确定顺序注册**、`deferred` 按需加载（已加载工具随会话快照恢复），以及 **`hidden_params` 宿主密钥注入**（凭据不进入模型上下文）。
-- **多 Agent 与后台子任务**：内置 `general`、`explorer`、`coder`、`reviewer`、`context_recovery`、`memory_retriever`；支持 `background: true` 跨轮后台执行，通过 `job_wait` / `job_result` / `job_cancel` 管理生命周期。
-- **跨会话记忆与独立验收**：偏好规则通过**逐字引文校验**与普通事实隔离存储，支持本地偏好卡 + Mem0 / Official Memory MCP 事实查询；可选启用 `[task] review = "independent"`，由全新只读上下文在交付前独立核验产物与归档证据。
+- **双协议、鲁棒性与可观测性**：支持 OpenAI Chat Completions 与 Responses API，支持 `reasoning_effort` 与独立 `subagent_reasoning_effort`；单轮命中 `finish_reason=length` 自动软打回拆小粒度而不直接中断长任务；按单轮落盘 `PromptTokens`、`CachedTokens`、`CompletionTokens` 与耗时，并基于真实用量自动校准估算。
+- **文件、搜索与多模态工具**：内置 `read_file`、`write_file`、`edit_file`、`list_files`、`glob`、`grep`、`view_image`（自动缩放压图并支持 `MicroCompact` 折叠旧图）与 `bash`（进程组超时取消与 512 KiB 首尾保留）；普通工具默认并行执行，引导同轮合批提速。
+- **持久化轻量计划板（`update_plan`）**：默认模式主 Agent 与普通子 Agent 均可使用 `update_plan` 拆解多步骤/并行子任务（支持多条 `in_progress`），状态随 `.state.json` 持久化、跨 `context_edit(base="fresh")` 不丢失，并通过尾部瞬时消息持续回显（不破坏前缀缓存）。
+- **按需加载的 Skills 与容错 MCP**：`load_skill` 支持 `SKILL.md` 渐进式披露、附带资源列表与技能根目录绝对路径；多 stdio MCP server **并发启动、按确定顺序注册**、支持 `deferred` 按需加载、MCP 图片块转换、**`hidden_params` 宿主密钥注入**，以及子进程意外崩溃后的**带限频懒重启**。
+- **有界嵌套与可续聊多 Agent**：内置 `general`、`explorer`、`coder`、`reviewer`、`context_recovery`、`memory_retriever`；支持有界嵌套（`subagent_max_depth`，默认 `2` 层）、按层独立无死锁并发信号量（`subagent_max_concurrent`，默认 `6`）、`resume_agent_id` 续聊追问（同进程 LRU=64 + `runTag` 防跨重启撞号），以及 `background: true` 后台执行（`job_wait` 支持 `job_ids` 批量等待、最长 30 分钟并附实时进度）。
+- **跨会话记忆与独立验收**：偏好规则通过**逐字引文校验**与普通事实隔离存储，支持本地偏好卡 + Mem0 / Official Memory MCP 事实查询；可选启用 `[task] review = "independent"`，由全新只读上下文（同样具备自动压缩能力）在交付前独立核验产物与归档证据。
+
+## 可视化客户端：Releaf-UI（Releaf Studio）
+
+如果你更习惯在浏览器里运行长任务、实时看子 Agent 分工与上下文压缩效果，可以搭配官方独立本机 Web 客户端 **[Releaf-UI（Releaf Studio）](https://github.com/djhwyy/Releaf-UI)** 使用：
+
+- **零前端依赖、纯本机运行**：基于 Node.js 20+ 原生 HTTP 服务，仅监听 `127.0.0.1:7317`，直接读取 `~/.releaf/sessions/` 下的 `.jsonl`、`.state.json` 与 `.blobs/`，启动时可从相邻 `releaf` 源码自动构建 CLI。
+- **多 Agent 与上下文可观测**：支持按主 Agent / 单个子 Agent 实例筛选交互轨迹；自动统计 `update_plan`、`delegate_task`、主动整理、两级自动压缩与后续回读链路，支持点击 `rN` 按需还原外置 `.blobs/` 原文查看。
+- **能力库与会话管理**：内置 Skills / MCP 能力库面板（调用 CLI `-print-capabilities`）、模型与轮数上限展示（`-print-runtime`），以及会话创建、搜索、重命名、归档与中途停止。
+
+```bash
+git clone https://github.com/djhwyy/Releaf-UI.git releaf-ui
+cd releaf-ui && npm start
+# 浏览器打开 http://127.0.0.1:7317
+```
 
 ## 作为 Go 库嵌入
 
@@ -116,7 +135,7 @@ client := llm.NewOpenAIClient(llm.OpenAIConfig{
 reg := tool.NewRegistry()
 _ = builtin.RegisterAll(reg, "./workspace")
 mgr := contextmgr.New()
-for _, t := range contextmgr.Tools(mgr) {
+for _, t := range contextmgr.ToolsInWorkdir(mgr, "./workspace") {
     _ = reg.Register(t)
 }
 ag := agent.New(client, reg, mgr, agent.Options{Streaming: true})
@@ -125,8 +144,8 @@ res, err := ag.Run(ctx, "梳理这个目录的模块结构")
 
 ## 安全边界说明
 
-- **工作目录隔离**：所有文件与只读搜索工具（`read_file` / `write_file` / `edit_file` / `list_files` / `glob` / `grep`）均限制在会话工作目录内，并通过符号链接解析阻断目录外逃逸。
-- **`bash` 非系统沙箱**：`bash` 以当前操作系统用户权限在工作目录下执行，如需强隔离请在容器或受限环境中运行。
+- **工作目录隔离**：所有文件、搜索、看图与导出工具（`read_file` / `write_file` / `edit_file` / `list_files` / `glob` / `grep` / `view_image` / `context_export`）均基于 Go `os.OpenRoot` 强制限制在会话工作目录内，阻断 `..` 与符号链接逃逸。
+- **`bash` 边界约束**：`bash` 以当前操作系统用户权限在工作目录下执行（非系统沙箱）；主 Agent 与子 Agent 提示词均明确禁止通过 `bash` 扫描 `~`、`/`、`~/.releaf/sessions` 或其他会话工作区及探测本地钥匙串，如需强隔离请在容器或受限环境中运行。
 - **凭据保护**：MCP `hidden_params` 由宿主在调用瞬间注入参数并通过原始 Schema 校验，不暴露给模型；但请仍避免让远端工具把凭据回显在输出正文里。
 
 ## 文档与协议

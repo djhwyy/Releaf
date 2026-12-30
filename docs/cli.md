@@ -92,7 +92,9 @@ api_key = "ollama"                      # 本地无鉴权服务填任意非空�
 
 模型 provider 可设置 `request_timeout_sec`（默认 300 秒），从每次 HTTP 尝试开始计时，覆盖等待响应头、读取完整正文或流式输出。超时、临时网络故障或流意外结束时，按同一个 `max_retries` 预算重新请求本轮输入（默认最多重试 3 次）；每次尝试有完整时限。用户取消及 401/403 不重试。失败尝试的工具调用不会执行；已显示的流式进度是临时内容，重试时可能重复。没有按整个任务耗时自动取消的机制。
 
-每个 MCP 服务的 `startup_timeout_sec` 默认 15 秒，覆盖握手及分页发现工具；`tool_timeout_sec` 默认 120 秒。启动超时跳过该服务；调用超时返回工具错误，不自动重发。在写入队列中取消表示尚未发送；已经发送但未拿到回包时，远端结果未知。写入过程中超时可能留下半条消息，因此关闭该服务连接，其他在途调用也会失败。以上超时项设为 0 或省略使用默认值。
+若单轮模型输出命中长度截断（`length` / `max_output_tokens` / `max_tokens`），运行时不会执行任何截断工具或交付半成品，而是自动软打回并提示模型缩小单次写入粒度（连续最多软重试 2 次，第 3 次仍截断或命中 `content_filter` 则停止报错）。
+
+每个 MCP 服务的 `startup_timeout_sec` 默认 15 秒，覆盖握手及分页发现工具；`tool_timeout_sec` 默认 120 秒。启动超时跳过该服务；调用超时返回工具错误，不自动重发。在写入队列中取消表示尚未发送；已经发送但未拿到回包时，远端结果未知。写入过程中超时可能留下半条消息，因此关闭该服务连接，其他在途调用也会失败。若某个 MCP 子进程在长会话中途意外退出，下一次发起新调用前会自动触发带限频保护（默认 2 秒间隔）的懒重启与重新握手，不会盲目重放在途调用。以上超时项设为 0 或省略使用默认值。
 
 ## 试用跨会话记忆
 
@@ -143,7 +145,8 @@ printf '%s\n' '把这段文字改成一句话：我们计划在下周进行发�
 | `~/.releaf/config.toml` | 模型、Agent、MCP 和任务验收配置 |
 | `~/.releaf/skills/` | 会话共用的 Skills |
 | `~/.releaf/workspaces/<ID>/` | 会话文件和交付物 |
-| `~/.releaf/sessions/<ID>.state.json` | 用于恢复的原始记录、工作视图、已加载的 deferred 工具及任务状态 |
+| `~/.releaf/sessions/<ID>.state.json` | 用于恢复的原始记录、工作视图、冻结展示预算、任务计划、已加载的 deferred 工具及验收状态 |
+| `~/.releaf/sessions/<ID>.blobs/` | `>= 256 KiB` 不可变超大消息正文的 SHA-256 外置存储目录（按需创建，避免快照膨胀） |
 | `~/.releaf/sessions/<ID>.jsonl` | 用于复盘的事件流，包括工具和子 Agent 事件 |
 
 ## 查看上下文变更与缓存命中轨迹
@@ -168,9 +171,19 @@ jq -c 'select(.usage != null and .type != "done") | {turn, type, duration_ms, pr
 
 主 Agent 可以用 `delegate_task({"type":"explorer","task":"核对实现","background":true})` 开始后台子任务。默认省略 `background` 时仍同步执行。目前只有 `delegate_task` 支持后台模式。`accepted` 回执只表示已受理；父 Agent 可在下一轮继续独立工作。子 Agent 共享会话工作目录，因此有读写依赖的任务仍应分开安排。
 
-每轮显示未处理任务的 ID、状态和距最后一次可观测事件的时间。没有其他工作时可用 `job_wait({"job_id":"…","timeout_seconds":10})` 有界等待；用 `job_result({"job_id":"…"})` 按需取回结果，或 `job_cancel({"job_id":"…"})` 放弃结果并请求取消。未领取或放弃的任务会阻止提交最终答复。取消不保证撤销外部操作，久未返回也不代表失败；没有自动重试。
+每轮显示未处理任务的 ID、状态、最近进度与距最后一次可观测事件的时间。没有其他工作时可用 `job_wait({"job_ids":["…"],"timeout_seconds":120})` 有界等待单个或多个任务（任一完成即返回，默认 `120` 秒，最长 `1800` 秒 / 30 分钟）；用 `job_result({"job_id":"…"})` 按需取回结果，或 `job_cancel({"job_id":"…"})` 放弃结果并请求取消。未领取或放弃的任务会阻止提交最终答复。取消不保证撤销外部操作，久未返回也不代表失败；没有自动重试。
 
 后台执行限于当前运行，不是常驻服务。会话检查点保存任务状态和已有结果；从记录为运行中的检查点重启，状态为 `interrupted`，不会自动重放。父视图快照在派遣时确定，后台线程不改写原始受理回执。
+
+## 子 Agent 嵌套、并发与续聊
+
+在 `[agent]` 中可细粒度控制子 Agent 行为（均支持省略使用内置默认值）：
+
+- `subagent_max_turns`：单个子 Agent 的最大轮数上限，默认取 `min(max_turns, 1000)`；调用 `delegate_task` 时也可传更紧的 `max_turns`。
+- `subagent_max_depth`：最大嵌套深度，默认 `2`（主 Agent 为第 0 层，一级子 Agent 为第 1 层可再派叶子，二级叶子不再拥有 `delegate_task`）。设为 `1` 可切回扁平模式；`context_recovery` 与 `memory_retriever` 永不允许嵌套。
+- `subagent_max_concurrent`：单层同时运行的子 Agent 并发上限，默认 `6`（按层独立信号量防死锁，超出自动排队并响应取消）。
+- `subagent_reasoning_effort`：可选为子 Agent 单独指定较低思考强度（如 `"medium"`），兼顾主 Agent 规划质量与子 Agent 并行速度。
+- **续聊追问（`resume_agent_id`）**：普通子 Agent 结果会返回带运行前缀的 `agent_id`（如 `explorer-k4m9x2-1`），同一次运行内直接父级可通过 `resume_agent_id` 追问细节、复用其上下文与 KV Cache（进程内 LRU 保留最近 64 个，跨进程重启自动隔离不撞号；要求独立新上下文的复测审计与试读不应复用）。
 
 ## 参数速查
 
@@ -188,7 +201,9 @@ jq -c 'select(.usage != null and .type != "done") | {turn, type, duration_ms, pr
 | `-session-dir DIR` | 快照和事件日志目录，默认 `~/.releaf/sessions`。 |
 | `-skills-dir DIR` | Skills 根目录，默认 `~/.releaf/skills`。 |
 | `-max-turns N` | 主 Agent 和普通子 Agent 每次运行各自的最大轮数，默认 `1000`；显式参数覆盖 `[agent].max_turns`。 |
+| `-print-model` | 输出当前配置解析出的模型名并退出，不运行任务。 |
 | `-print-runtime` | 以 JSON 输出当前配置生效的模型名和轮数上限，不运行任务。 |
+| `-print-capabilities` | 以 JSON 输出已发现的 Skills 与已配置的 MCP 清单，不启动任务或 MCP 服务。 |
 | `-auto-compact-tokens N` | 自动压缩触发阈值，默认估算 `100000` tokens。`0` 使用内置默认值，负数关闭自动压缩；主动编辑仍可用。 |
 | `-stream=false` | 关闭流式模型调用；默认 `true`。布尔值用等号传入。 |
 | `-system TEXT` | 自定义系统提示词。未设置时使用配置或默认提示。 |
