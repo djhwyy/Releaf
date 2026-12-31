@@ -205,6 +205,9 @@ func TestEditRejectsSummaryOnlyWithoutViewChange(t *testing.T) {
 		t.Fatalf("被拒绝的空编辑不应写入摘要或版本栈: versions=%d records=%d", len(m.versions), len(m.records))
 	}
 	// 配合实际移出或 base=fresh 时应正常生效。
+	if _, err := m.Edit(Edit{Base: "fresh"}); err == nil || !strings.Contains(err.Error(), "agent_id") {
+		t.Fatalf("base=fresh 且无 summary/include 时应拒绝盲清空: err=%v", err)
+	}
 	mut, err := m.Edit(Edit{Base: "fresh", Summary: "清理旧探索后的结论"})
 	if err != nil || mut.Version != 1 {
 		t.Fatalf("带 base=fresh 的编辑应成功: mut=%+v err=%v", mut, err)
@@ -649,5 +652,200 @@ func TestEditExcludeAutoSkipsProtectedAndAbsentAndStripsReasoningInSnapshot(t *t
 	}
 	if strings.Contains(string(snap), "一大段不会回传的内部思考") {
 		t.Fatal("Snapshot 不应保存不会回传的 reasoning_content")
+	}
+}
+
+func TestLoadSkillPreservedAcrossCompactionAndFreshUntilExcluded(t *testing.T) {
+	m := New()
+	m.AppendUser("按规范完成冷启动任务")
+
+	// r2: 纯 load_skill 长结果（>2000 字符）
+	skillMain := "[已加载 Skill: coldstart]\n" + strings.Repeat("规范条文甲。", 500)
+	m.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+		{ID: "s1", Function: llm.FunctionCall{Name: "load_skill"}},
+	}})
+	if err := m.AppendToolResult("s1", "load_skill", skillMain); err != nil {
+		t.Fatal(err)
+	}
+
+	// r3: 同组混含大 bash 与 load_skill（类似真实会话中的并行工具组）
+	bigBash := "BASH_HEAD_" + strings.Repeat("普通命令日志。", 500) + "_BASH_TAIL"
+	skillRef := "[Skill 资源: coldstart / references/audit.md]\n" + strings.Repeat("审计细则乙。", 500)
+	m.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+		{ID: "b1", Function: llm.FunctionCall{Name: "bash"}},
+		{ID: "s2", Function: llm.FunctionCall{Name: "load_skill"}},
+	}})
+	if err := m.AppendToolResult("b1", "bash", bigBash); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.AppendToolResult("s2", "load_skill", skillRef); err != nil {
+		t.Fatal(err)
+	}
+
+	// r4: 可压缩的普通长助手记录
+	assistant(m, strings.Repeat("早期调研过程记录。", 120))
+	// r5: 最新用户消息（位于保留窗口内）
+	m.AppendUser("继续下一阶段")
+
+	// 1. 一级 MicroCompact：纯 load_skill r2 不折叠；混组 r3 仅折叠 bash，load_skill 正文保持完整
+	if _, ok := m.MicroCompact(1, true); !ok {
+		t.Fatal("MicroCompact 应折叠混组 r3 中的大 bash 回执")
+	}
+	if slices.Contains(m.active.Folded, 2) {
+		t.Fatal("纯 load_skill 记录 r2 不应进入 Folded")
+	}
+	visibleAfterMicro := FormatTranscript(m.Messages())
+	if !strings.Contains(visibleAfterMicro, skillMain) {
+		t.Fatal("r2 的 load_skill 正文在 MicroCompact 后必须保持完整")
+	}
+	if !strings.Contains(visibleAfterMicro, skillRef) {
+		t.Fatal("混组 r3 中的 load_skill 正文在 MicroCompact 后必须保持完整")
+	}
+	if strings.Contains(visibleAfterMicro, bigBash) || !strings.Contains(visibleAfterMicro, "旧工具结果已折叠") {
+		t.Fatal("混组 r3 中的普通大 bash 回执应被 MicroCompact 折叠")
+	}
+
+	// 2. 二级 AutoCompactWith：跳过 r2/r3，仅压缩普通记录 r4，且在背景中告知保留的 load_skill
+	var gotIn CompactInput
+	out, err := m.AutoCompactWith(context.Background(), CompactOptions{KeepRecent: 1}, func(_ context.Context, in CompactInput) (string, error) {
+		gotIn = in
+		return "已完成早期调研（见 r4）", nil
+	})
+	if err != nil || !out.Changed {
+		t.Fatalf("AutoCompactWith 应压缩普通记录 r4: out=%+v err=%v", out, err)
+	}
+	if !slices.Equal(gotIn.Refs, []int{4}) {
+		t.Fatalf("AutoCompactWith 应跳过 load_skill 记录 r2/r3，仅压缩 [4]，实际 Refs=%v", gotIn.Refs)
+	}
+	if !strings.Contains(gotIn.ContextBrief, "默认保留的 load_skill 规范记录") {
+		t.Fatalf("摘要背景应标明默认保留的 load_skill 记录: %s", gotIn.ContextBrief)
+	}
+
+	// 3. context_inspect 展示默认保留 Skill 头部清单与行状态
+	reg := tool.NewRegistry()
+	for _, tl := range Tools(m) {
+		_ = reg.Register(tl)
+	}
+	inspectRes := reg.Execute(context.Background(), "context_inspect", []byte(`{"status":"visible"}`))
+	if inspectRes.IsError {
+		t.Fatalf("context_inspect 失败: %+v", inspectRes)
+	}
+	for _, want := range []string{"默认保留 Skill=r2、r3", "可见(Skill默认保留)"} {
+		if !strings.Contains(inspectRes.Content, want) {
+			t.Fatalf("context_inspect 应提示 %q:\n%s", want, inspectRes.Content)
+		}
+	}
+
+	// 4. base="fresh" 未传 include 时，默认自动保留当前可见的 load_skill（r2、r3），同时移出普通记录 r6
+	freshRes := reg.Execute(context.Background(), "context_edit", []byte(`{"base":"fresh","summary":"切换阶段二"}`))
+	if freshRes.IsError {
+		t.Fatalf("base=fresh 失败: %+v", freshRes)
+	}
+	visibleAfterFresh := FormatTranscript(m.Messages())
+	if !strings.Contains(visibleAfterFresh, skillMain) || !strings.Contains(visibleAfterFresh, skillRef) {
+		t.Fatal("base=fresh 应默认保留当前可见的 load_skill 记录 r2 与 r3")
+	}
+	if strings.Contains(visibleAfterFresh, "已完成早期调研") {
+		t.Fatal("base=fresh 应移出旧普通摘要记录 r6")
+	}
+
+	// 5. 显式 exclude 可卸载 load_skill r2，且后续再做 base="fresh" 不会复活已卸载的 r2
+	exRes := reg.Execute(context.Background(), "context_edit", []byte(`{"exclude":["r2"]}`))
+	if exRes.IsError {
+		t.Fatalf("显式 exclude 卸载 load_skill r2 失败: %+v", exRes)
+	}
+	if strings.Contains(FormatTranscript(m.Messages()), skillMain) {
+		t.Fatal("显式 exclude 后 r2 应被卸载")
+	}
+	assistant(m, "阶段二临时探索")
+	freshAgain := reg.Execute(context.Background(), "context_edit", []byte(`{"base":"fresh","summary":"切换阶段三"}`))
+	if freshAgain.IsError {
+		t.Fatalf("第二次 base=fresh 失败: %+v", freshAgain)
+	}
+	visibleAfterFresh2 := FormatTranscript(m.Messages())
+	if strings.Contains(visibleAfterFresh2, skillMain) {
+		t.Fatal("已显式卸载的 r2 不应在后续 base=fresh 中复活")
+	}
+	if !strings.Contains(visibleAfterFresh2, skillRef) {
+		t.Fatal("未卸载的 r3 应在后续 base=fresh 中继续保留")
+	}
+
+	// 6. base="fresh" 配合显式 exclude 可在重组时直接卸载 r3
+	freshUnload := reg.Execute(context.Background(), "context_edit", []byte(`{"base":"fresh","exclude":["r3"],"summary":"卸载旧 skill"}`))
+	if freshUnload.IsError {
+		t.Fatalf("base=fresh + exclude 卸载 r3 失败: %+v", freshUnload)
+	}
+	if strings.Contains(FormatTranscript(m.Messages()), skillRef) {
+		t.Fatal("base=fresh 配合显式 exclude 应成功卸载 r3")
+	}
+
+	// 7. 仅剩 load_skill 阻塞 AutoCompactWith 时返回 SkipPinnedBlocking
+	m2 := New()
+	m2.AppendUser("仅剩 skill 的场景")
+	m2.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "s1", Function: llm.FunctionCall{Name: "load_skill"}}}})
+	_ = m2.AppendToolResult("s1", "load_skill", skillMain)
+	m2.AppendUser("继续")
+	out2, err := m2.AutoCompactWith(context.Background(), CompactOptions{KeepRecent: 1}, func(context.Context, CompactInput) (string, error) {
+		return "不应触发", nil
+	})
+	if err != nil || out2.Changed || out2.Skip != SkipPinnedBlocking {
+		t.Fatalf("仅剩 load_skill 阻塞时应返回 SkipPinnedBlocking: out=%+v err=%v", out2, err)
+	}
+}
+
+func TestInspectDecodesJSONArgsMultiSlotAndReadShowsCallSummary(t *testing.T) {
+	m := New()
+	m.AppendUser("拉取线上 TCC 配置")
+	m.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+		{ID: "c1", Function: llm.FunctionCall{
+			Name:      "mcp_afs",
+			Arguments: `{"Command":"afs cat /knowledge/code/resources/tcc -key=\"copilot_fc_conf\" -psm=\"life.qa.copilot\""}`,
+		}},
+		{ID: "c2", Function: llm.FunctionCall{
+			Name:      "mcp_afs",
+			Arguments: `{"Command":"afs cat /knowledge/code/resources/tcc -key=\"rag_config\" -psm=\"life.agent.rag\""}`,
+		}},
+	}})
+	if err := m.AppendToolResult("c1", "mcp_afs", `{"Result":"copilot payload"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.AppendToolResult("c2", "mcp_afs", `{"Result":"rag payload"}`); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟已归档移出视图后回查
+	edit(t, m, Edit{Exclude: []int{2}})
+
+	// 1. 直接用未转义引号搜索 JSON 工具参数（之前会被 \" 转义卡死返回空）
+	hitRag, err := m.inspect(inspectArgs{Query: `-key="rag_config"`, Status: "all"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"r2 ·", "命中调用参数 result=2（mcp_afs）", `-key="rag_config"`, `-psm="life.agent.rag"`} {
+		if !strings.Contains(hitRag, want) {
+			t.Fatalf("搜索未转义参数应命中并完整展示 %q:\n%s", want, hitRag)
+		}
+	}
+
+	// 2. 同组两个调用同时命中时，两条调用参数均应列出
+	hitBoth, err := m.inspect(inspectArgs{Query: "resources/tcc", Status: "all"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"命中调用参数 result=1（mcp_afs）", "copilot_fc_conf", "命中调用参数 result=2（mcp_afs）", "rag_config"} {
+		if !strings.Contains(hitBoth, want) {
+			t.Fatalf("同组多调用命中应列出 %q:\n%s", want, hitBoth)
+		}
+	}
+
+	// 3. context_read 指定 result=2 时，头部应附带对应调用的参数摘要
+	slot := 2
+	page, err := m.read(readArgs{Ref: 2, Result: &slot, Offset: 0, Limit: 200})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`[调用 result=2：mcp_afs(Command=afs cat /knowledge/code/resources/tcc -key="rag_config" -psm="life.agent.rag")]`, `"Result":"rag payload"`} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("context_read(result=2) 缺少 %q:\n%s", want, page)
+		}
 	}
 }

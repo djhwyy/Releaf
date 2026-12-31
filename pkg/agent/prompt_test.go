@@ -30,6 +30,8 @@ func TestDefaultSystemPromptSections(t *testing.T) {
 		"GIT_TERMINAL_PROMPT=0",
 		"git credential",
 		"历史任务产物",
+		"默认不会被自动压缩",
+		"显式 context_edit(exclude)",
 	} {
 		if !strings.Contains(prompt, section) {
 			t.Fatalf("系统提示词缺少 %q", section)

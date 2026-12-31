@@ -32,11 +32,11 @@ func ToolsInWorkdir(m *Manager, workdir string) []tool.Tool {
 func ExportTool(m *Manager, workdir string) tool.Tool {
 	return bind(tool.Spec{
 		Name:        "context_export",
-		Description: "将已归档的原始记录或指定工具结果全文导出到工作目录内的文件（不会修改工作视图），便于用 python3、jq、grep 等脚本分析超大 JSON 或长日志。",
+		Description: "将已归档的原始记录或指定工具结果全文导出到工作目录内的文件（不会修改工作视图），便于用 python3、jq、grep 等脚本分析超大 JSON 或长日志。只读分析场景应导出到独立临时路径，避免覆盖或混入正式产物。",
 		Parameters: tool.ObjectSchema(map[string]any{
 			"ref":    tool.StringProp("记录号，例如 r18"),
 			"result": tool.IntProp("可选：回执给出的组内工具结果序号，从 1 开始；单工具轮省略时默认导出该工具原始正文，多工具轮省略时导出整组转写"),
-			"path":   tool.StringProp("工作目录内的目标文件路径，例如 _work/tcc_conf.json"),
+			"path":   tool.StringProp("工作目录内的目标文件路径，例如 _tmp/result.json"),
 		}, "ref", "path"),
 	}, func(args exportArgs) (string, error) {
 		return m.exportToWorkdir(workdir, args)

@@ -92,9 +92,9 @@ cp -n config.example.toml ~/.releaf/config.toml  # 不覆盖已有文件
 
 | 模型要做什么 | Releaf 提供的能力 |
 |---|---|
-| **换方向或清理干扰内容** | `context_edit` 原子编辑下一轮工作视图，支持 `base="fresh"`、`include` 固定、`exclude` 移出、`unpin` 解除固定、`preview` 预览、`restore="vN"` 回退。用户原话自动保护跳过；拒绝仅写 `summary` 的空编辑；已提交摘要在投影层自动去重不占双份 token。 |
-| **处理超大工具回执** | **新/旧双策略投影**：首次展示在工具组闭合瞬间按剩余预算冻结配额（单条上限 24,000 字，同批普通结果共享 36,000 字注水分配，`load_skill` 豁免 64,000 字），按 80%/20% 保留首尾正文并在省略区附 **Markdown 标题大纲（含精确 `offset`）或 JSON 顶层结构索引**；进入历史后由 `MicroCompact` 统一折回首尾各 256 字。 |
-| **精准查证或脚本分析归档** | `context_inspect` 按关键词与 `status`（`visible`/`archived`/`pinned`）检索，返回 `rN`、`result` 与 `offset`；`context_read` 按页读取原文（单次最多 16,000 字）；遇到超大 JSON/日志需用 `python3`/`jq` 统计时，用 `context_export` 安全落盘到工作目录内再分析。 |
+| **换方向或清理干扰内容** | `context_edit` 原子编辑下一轮工作视图，支持 `base="fresh"`、`include` 固定、`exclude` 移出、`unpin` 解除固定、`preview` 预览、`restore="vN"` 回退。用户原话自动保护跳过，`load_skill` 规范记录在 `base="fresh"` 与自动压缩中默认保留（仅显式 `exclude` 时卸载）；拒绝仅写 `summary` 的空编辑；已提交摘要在投影层自动去重不占双份 token。 |
+| **处理超大工具回执** | **新/旧双策略投影**：首次展示在工具组闭合瞬间按剩余预算冻结配额（普通单条上限 24,000 字 / 同批 36,000 字；`delegate_task` 汇报在总上下文不超过自动压缩阈值 90% 时全量透出，超限时按体积从小到大优先保全量、剩余汇报共享余量并保底 4,000 字，关闭自动压缩时兜底 96,000 字；`load_skill` 豁免 64,000 字；超出配额不足 2,000 字时免于碎截断），按 80%/20% 保留首尾正文并在省略区附 **Markdown 标题大纲（含精确 `offset`）或 JSON 顶层结构索引**；进入历史后由 `MicroCompact` 将非 `load_skill` 大回执折回首尾各 256 字，`load_skill` 默认不折叠。 |
+| **精准查证或脚本分析归档** | `context_inspect` 按关键词与 `status`（`visible`/`archived`/`pinned`）检索，自动解码 JSON 工具参数并列出同组多处命中（返回 `rN`、`result` 与 `offset`）；`context_read` 按页读取原文（单次最多 16,000 字，指定 `result` 时头部附带调用参数摘要）；遇到超大 JSON/日志需用 `python3`/`jq` 统计时，用 `context_export` 安全落盘到工作目录内再分析。 |
 | **跨多条归档记录找证据** | 派遣只读 `context_recovery` 子 Agent 查询父会话归档，只返回 `rN` 引用和短摘录，把繁杂搜索过程隔绝在父视图之外。 |
 | **工作视图接近预算** | **两级自动压缩**：一级零模型调用微压缩（`micro_compact`）先将较早未固定的大回执与旧图片折为轻量预览；仍未压回 75% 低水位再触发二级摘要，喂给摘要模型只读用户目标/纠正与 `rN` 编号，生成带引用的 `[工作摘要]`。 |
 | **轻量化快照持久化** | `>= 256 KiB` 的不可变大回执自动按 SHA-256 外置到 `<ID>.blobs/`，主快照 `.state.json` 保持轻量，每轮检查点零重复写盘。 |

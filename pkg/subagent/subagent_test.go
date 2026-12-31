@@ -995,6 +995,9 @@ func TestResumeSubagentPreservesContextAndEnforcesBoundaries(t *testing.T) {
 	if !strings.Contains(mgr.PromptSection(), "优先传入 resume_agent_id") || !strings.Contains(mgr.PromptSection(), "全新独立上下文") {
 		t.Fatalf("PromptSection 缺少 resume_agent_id 复用引导与独立隔离说明: %s", mgr.PromptSection())
 	}
+	if !strings.Contains(mgr.PromptSection(), "按独立文件拆分的批量修复") || !strings.Contains(mgr.PromptSection(), "严禁抢跑并行") {
+		t.Fatalf("PromptSection 缺少批量修复并行引导与快照强依赖禁抢跑红线: %s", mgr.PromptSection())
+	}
 
 	// 5. 校验并发续聊同一子 Agent 被互斥拦截。
 	started := make(chan struct{})

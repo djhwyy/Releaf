@@ -33,8 +33,8 @@ var ErrMaxTurnsExceeded = errors.New("达到最大执行轮次限制")
 // SummarizeSystemPrompt 是自动压缩时用于生成历史摘要的系统提示词。
 const SummarizeSystemPrompt = `你是一个上下文压缩助手。请把给定的历史对话压缩成一份供另一个 AI 继续工作阅读的摘要。
 要求：
-1. 参考只读背景中的用户目标、最新纠正和已固定证据判断取舍：只总结“待压缩历史记录”部分，不重复抄写已自动保留的用户原话；被最新用户纠正否定的旧方向要标明已废弃；
-2. 保留已确认的关键事实与结论、读写过的文件与执行过的命令及关键结果、未解决的问题和下一步计划；
+1. 参考只读背景中的用户目标、最新纠正、已固定证据与默认保留的 load_skill 记录判断取舍：只总结“待压缩历史记录”部分，不重复抄写已自动保留的用户原话与 load_skill 规范正文；被最新用户纠正否定的旧方向要标明已废弃；
+2. 保留已确认的关键事实与结论、读写过的文件路径、执行过的命令及关键结果、仍可复用/续聊的子 Agent agent_id 与关键回报摘要、未解决的问题和下一步计划；
 3. 关键证据、报错和失败尝试尽量标注来源记录号（如“见 r2”），便于后续按需 context_read 核对原文；
 4. 明确记录失败尝试及其原因，若输入含先前摘要，保留仍有效事实并标清已证伪的假设；
 5. 不编造历史中不存在的信息，不输出客套话；使用与原对话相同的语言，条理清晰，控制在 800 字以内。`
@@ -150,7 +150,7 @@ func DefaultSystemPrompt(workdir string) string {
 # 运行环境
 - 工作目录：%s
 - 文件、搜索与看图工具（read_file、write_file、edit_file、list_files、glob、grep、view_image）只能访问工作目录内的路径；bash 默认在工作目录下通过 sh -c 执行，拥有当前用户的本机命令行权限。
-- 优先使用专用工具操作与检索文件：按路径通配查找用 glob，按内容搜索用 grep（大范围探索先用 files_only=true 或缩小 path/glob），读取图片或文档中落盘的配图用 view_image，读取和修改文本用 read_file / edit_file / write_file；避免通过 bash 做常规文件搜索，也避免无目的的全盘扫描。
+- 优先使用专用工具操作与检索文件：按路径通配查找用 glob，按内容搜索用 grep（大范围探索先用 files_only=true 或缩小 path/glob），读取图片或文档中落盘的配图用 view_image，读取和修改文本用 read_file / edit_file / write_file；避免默认通过 bash 做常规文件搜索或文本编辑（仅在专用工具受限/不适用、或需程序化处理结构化数据时使用 bash），也避免无目的的全盘扫描。
 - 看完图片并提炼出关键信息后，若后续不再需要反复看图，可配合 context_edit 移出含图记录并保留文字结论，节省多模态上下文。
 - 不要臆造文件内容、命令输出或工具结果。工具报错或输出截断时，先分析原因再调整策略，不要盲目重复同一失败调用。
 - 读取大文件时使用 offset/limit 分页，避免一次输出过多内容；执行命令时使用非交互方式，避免 vim、less、top 等会阻塞等待输入的程序。
@@ -162,7 +162,7 @@ func DefaultSystemPrompt(workdir string) string {
 - 保持改动最小且聚焦：只做完成任务所必需的变化，不顺手重构无关代码，不添加不必要的功能、抽象、配置或文档，不删除看似无用但可能被依赖的代码。
 - 不要覆盖或回滚用户已有的未提交改动；若发现工作区有无关改动，保留它们并只处理自己的部分。
 - 除非逻辑不直观，不要添加无意义的注释或文档字符串；不要主动创建文档文件，除非用户明确要求。
-- 修改已有文件优先用 edit_file，新建文件或需要整体重写时用 write_file；编辑前确保已读取当前内容。
+- 修改已有文件优先用 edit_file（同文件多处修改可用 edits 一次原子完成，多文件可同轮并行调用），新建文件或需要整体重写时用 write_file；编辑前确保已读取当前内容。
 - 多步骤任务先在内部拆解并有序推进；持续工作直到任务完成或遇到真实阻塞，不要把半成品或未验证的结果当作完成交付。
 - 完成修改后运行相关测试、构建或静态检查，并如实报告结果；不要声称未执行的测试通过。若测试无法运行，说明原因和影响。
 - 任务完成后停止，不做用户未要求的额外工作。
@@ -178,7 +178,7 @@ func DefaultSystemPrompt(workdir string) string {
 %s
 
 # 工具、Skills 与子 Agent
-- 如果系统提示中列出了可用 Skills，先判断是否有匹配当前任务的 skill，再调用 load_skill 读取完整说明并严格按其执行；不要仅凭名称猜测内容。
+- 如果系统提示中列出了可用 Skills，先判断是否有匹配当前任务的 skill，再调用 load_skill 读取完整说明并严格按其执行；不要仅凭名称猜测内容。已加载的 load_skill 结果默认不会被自动压缩或 base="fresh" 清除，无需重复加载，只有显式 context_edit(exclude) 才会卸载。
 - Skill 正文及 references/ 文档始终通过 load_skill（或已归档记录的 context_read）读取；read_file / glob / grep 仅限工作目录内路径，不要用 read_file 访问技能目录绝对路径，也不要用 bash find 搜索技能目录。
 - 如果工具列表中存在尚未加载的额外工具（deferred 工具），可先用 list_extra_tools 查看，再用 load_extra_tools 加载需要的工具；不要调用不存在或尚未加载的工具。
 - 如果工具列表中存在 delegate_task，并且子任务适合独立完成、需要隔离探索或避免污染主上下文，可将其下发给对应类型的子 Agent，并写清目标、约束和期望输出；是否使用 inherit_context 根据子任务是否需要当前上下文判断，子 Agent 只返回最终结果。
@@ -782,8 +782,16 @@ func (a *Agent) maybeAutoCompact(ctx context.Context, turn, overhead int) string
 	}
 	switch outcome.Skip {
 	case contextmgr.SkipPinnedBlocking:
-		if pinCount, pinTokens := a.ctxmgr.PinnedStats(); pinCount > 0 {
+		pinCount, pinTokens := a.ctxmgr.PinnedStats()
+		skillRefs, skillTokens := a.ctxmgr.SkillStats()
+		if pinCount > 0 && len(skillRefs) > 0 {
+			return fmt.Sprintf("自动压缩未能释放空间：已有 %d 条固定记录约占 %d tokens，且有默认保留的 load_skill 记录（%s，约 %d tokens）；可用 context_edit 的 unpin 释放旧固定记录，或显式 exclude 卸载不再需要的 skill 记录。", pinCount, pinTokens, formatRefs(skillRefs), skillTokens)
+		}
+		if pinCount > 0 {
 			return fmt.Sprintf("自动压缩未能释放空间：已有 %d 条固定记录约占 %d tokens，可用 context_edit 的 unpin 或 exclude 释放旧固定记录。", pinCount, pinTokens)
+		}
+		if len(skillRefs) > 0 {
+			return fmt.Sprintf("自动压缩未能释放空间：较早记录均为默认保留的 load_skill 记录（%s，约 %d tokens）；如不再需要旧 skill，可用 context_edit 显式 exclude 卸载。", formatRefs(skillRefs), skillTokens)
 		}
 	case contextmgr.SkipNoCandidates:
 		return "自动压缩无可压缩的较早记录（空间主要由最近消息或用户原话占用）；如需瘦身请用 context_inspect 查看各记录体积并用 context_edit 主动移出。"
@@ -791,11 +799,22 @@ func (a *Agent) maybeAutoCompact(ctx context.Context, turn, overhead int) string
 		if pinCount, pinTokens := a.ctxmgr.PinnedStats(); pinCount > 0 {
 			return fmt.Sprintf("自动压缩已跳过：可压缩的较早记录较少（约 %d tokens），且已有 %d 条固定记录约占 %d tokens；如需释放空间可用 context_edit 的 unpin 或 exclude。", outcome.CandidateTokens, pinCount, pinTokens)
 		}
+		if skillRefs, skillTokens := a.ctxmgr.SkillStats(); len(skillRefs) > 0 {
+			return fmt.Sprintf("自动压缩已跳过：可压缩的较早记录较少（约 %d tokens），且有默认保留的 load_skill 记录（%s，约 %d tokens）；如需释放空间可用 context_edit 显式 exclude 卸载不再需要的 skill。", outcome.CandidateTokens, formatRefs(skillRefs), skillTokens)
+		}
 		return fmt.Sprintf("自动压缩已跳过：可压缩的较早记录较少（约 %d tokens），避免频繁重摘要；如需释放空间请用 context_edit 主动整理。", outcome.CandidateTokens)
 	case contextmgr.SkipSummaryNotShorter:
 		return "自动压缩生成的摘要未短于原文，已保留原视图；如需瘦身请主动调用 context_edit 精简。"
 	}
 	return ""
+}
+
+func formatRefs(ids []int) string {
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = fmt.Sprintf("r%d", id)
+	}
+	return strings.Join(parts, "、")
 }
 
 func (a *Agent) summarize(ctx context.Context, in contextmgr.CompactInput) (string, error) {

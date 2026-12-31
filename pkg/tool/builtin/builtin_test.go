@@ -352,3 +352,69 @@ func TestViewImageToolResizeAndSymlinkContainment(t *testing.T) {
 		t.Fatalf("symlink outside workdir should fail: %+v", r)
 	}
 }
+
+func TestEditFileMultiAtomicAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	reg := tool.NewRegistry()
+	if err := RegisterAll(reg, dir); err != nil {
+		t.Fatal(err)
+	}
+	orig := "alpha = 1\nbeta = 2\nfoo = x\nfoo = x\nremove_me\n"
+	target := filepath.Join(dir, "doc.txt")
+	if err := os.WriteFile(target, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 任一项失败时整文件原子不修改，并精确指出出错项
+	res := call(t, reg, "edit_file", map[string]any{
+		"path": "doc.txt",
+		"edits": []map[string]any{
+			{"old_text": "alpha = 1", "new_text": "alpha = 10"},
+			{"old_text": "does_not_exist", "new_text": "nope"},
+		},
+	})
+	if !res.IsError || !strings.Contains(res.Content, "edits[1]") || !strings.Contains(res.Content, "整文件未修改") {
+		t.Fatalf("期望第 2 项失败并保持整文件未修改: %+v", res)
+	}
+	afterFail, err := os.ReadFile(target)
+	if err != nil || string(afterFail) != orig {
+		t.Fatalf("失败后文件不应被部分写入: got=%q err=%v", string(afterFail), err)
+	}
+
+	// 2. 禁止同时传入 edits 与顶层 old_text/new_text
+	res = call(t, reg, "edit_file", map[string]any{
+		"path":     "doc.txt",
+		"old_text": "alpha = 1",
+		"new_text": "alpha = 2",
+		"edits":    []map[string]any{{"old_text": "beta = 2", "new_text": "beta = 3"}},
+	})
+	if !res.IsError || !strings.Contains(res.Content, "不能同时传入") {
+		t.Fatalf("混用 edits 与顶层 old_text 应报错: %+v", res)
+	}
+
+	// 3. 缺参校验
+	if r := call(t, reg, "edit_file", map[string]any{"path": "doc.txt"}); !r.IsError {
+		t.Fatalf("既无 old_text 也无 edits 时应报错: %+v", r)
+	}
+
+	// 4. 多处按顺序原子应用（含普通替换、replace_all 与空串删除）
+	res = call(t, reg, "edit_file", map[string]any{
+		"path": "doc.txt",
+		"edits": []map[string]any{
+			{"old_text": "alpha = 1", "new_text": "alpha = 10"},
+			{"old_text": "foo = x", "new_text": "foo = y", "replace_all": true},
+			{"old_text": "remove_me\n", "new_text": ""},
+		},
+	})
+	if res.IsError || !strings.Contains(res.Content, "3 项编辑") || !strings.Contains(res.Content, "4 处内容") {
+		t.Fatalf("多处原子编辑应成功: %+v", res)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "alpha = 10\nbeta = 2\nfoo = y\nfoo = y\n"
+	if string(got) != want {
+		t.Fatalf("多处编辑结果不符:\ngot:\n%s\nwant:\n%s", string(got), want)
+	}
+}

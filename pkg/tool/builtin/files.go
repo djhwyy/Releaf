@@ -283,37 +283,78 @@ func newWriteFileTool(w *workspace) tool.Tool {
 	})
 }
 
-type editFileArgs struct {
-	Path       string  `json:"path"`
+type editOperation struct {
 	OldText    string  `json:"old_text"`
 	NewText    *string `json:"new_text"`
 	ReplaceAll bool    `json:"replace_all"`
 }
 
+type editFileArgs struct {
+	Path       string          `json:"path"`
+	OldText    string          `json:"old_text"`
+	NewText    *string         `json:"new_text"`
+	ReplaceAll bool            `json:"replace_all"`
+	Edits      []editOperation `json:"edits"`
+}
+
 func newEditFileTool(w *workspace) tool.Tool {
 	spec := tool.Spec{
 		Name:        "edit_file",
-		Description: "对工作目录内的文本文件做精确字符串替换。默认要求 old_text 只匹配一次；若匹配多次可提供更多上下文或设置 replace_all=true。",
+		Description: "对工作目录内的文本文件做精确字符串替换。支持单处替换（old_text/new_text）或对同一文件按顺序原子应用多处替换（edits 数组，任一项失败则整文件不修改）；默认要求每项 old_text 只匹配一次，匹配多次时可提供更多上下文或设置 replace_all=true。修改多个不同文件时，可同轮并行发出多个 edit_file（勿对同一文件并发调用）。",
 		Parameters: tool.ObjectSchema(map[string]any{
 			"path":        tool.StringProp("文件路径"),
-			"old_text":    tool.StringProp("要被替换的原始文本（必须在文件中精确匹配）"),
-			"new_text":    tool.StringProp("替换后的新文本；如需删除内容请显式传入空字符串"),
-			"replace_all": tool.BoolProp("是否替换所有匹配项，默认 false"),
-		}, "path", "old_text", "new_text"),
+			"old_text":    tool.StringProp("单处替换时使用：要被替换的原始文本（必须在文件中精确匹配）"),
+			"new_text":    tool.StringProp("单处替换时使用：替换后的新文本；如需删除内容请显式传入空字符串"),
+			"replace_all": tool.BoolProp("单处替换时使用：是否替换所有匹配项，默认 false"),
+			"edits": map[string]any{
+				"type":        "array",
+				"description": "多处替换时使用：对同一文件按顺序原子应用多组替换（任一项失败则整文件不修改）；不要与顶层 old_text/new_text 同时传入",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"old_text":    tool.StringProp("要被替换的原始文本（必须在文件中精确匹配）"),
+						"new_text":    tool.StringProp("替换后的新文本；如需删除内容请显式传入空字符串"),
+						"replace_all": tool.BoolProp("是否替换所有匹配项，默认 false"),
+					},
+					"required": []string{"old_text", "new_text"},
+				},
+			},
+		}, "path"),
 	}
 	return tool.NewFuncTool(spec, func(ctx context.Context, raw json.RawMessage) (tool.Result, error) {
 		var args editFileArgs
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return tool.Result{}, fmt.Errorf("参数解析失败: %w", err)
 		}
-		if args.OldText == "" {
-			return tool.Result{}, fmt.Errorf("old_text 不能为空")
-		}
-		if args.NewText == nil {
-			return tool.Result{}, fmt.Errorf("缺少 new_text 参数（如需删除内容请显式传入空字符串）")
-		}
-		if args.OldText == *args.NewText {
-			return tool.TextResult("old_text 与 new_text 相同，未做修改"), nil
+		multiMode := len(args.Edits) > 0
+		var ops []editOperation
+		if multiMode {
+			if args.OldText != "" || args.NewText != nil || args.ReplaceAll {
+				return tool.Result{}, fmt.Errorf("不能同时传入 edits 与顶层 old_text/new_text/replace_all，请二选一")
+			}
+			for idx, op := range args.Edits {
+				if op.OldText == "" {
+					return tool.Result{}, fmt.Errorf("edits[%d] 的 old_text 不能为空", idx)
+				}
+				if op.NewText == nil {
+					return tool.Result{}, fmt.Errorf("edits[%d] 缺少 new_text 参数（如需删除内容请显式传入空字符串）", idx)
+				}
+			}
+			ops = args.Edits
+		} else {
+			if args.OldText == "" && args.NewText == nil {
+				return tool.Result{}, fmt.Errorf("请提供 old_text/new_text（单处替换）或非空的 edits 数组（多处替换）")
+			}
+			if args.OldText == "" {
+				return tool.Result{}, fmt.Errorf("old_text 不能为空")
+			}
+			if args.NewText == nil {
+				return tool.Result{}, fmt.Errorf("缺少 new_text 参数（如需删除内容请显式传入空字符串）")
+			}
+			if args.OldText == *args.NewText {
+				return tool.TextResult("old_text 与 new_text 相同，未做修改"), nil
+			}
+			ops = []editOperation{{OldText: args.OldText, NewText: args.NewText, ReplaceAll: args.ReplaceAll}}
 		}
 		rel, err := w.resolveRel(args.Path)
 		if err != nil {
@@ -342,19 +383,37 @@ func newEditFileTool(w *workspace) tool.Tool {
 		if err != nil {
 			return tool.Result{}, fmt.Errorf("读取文件失败: %w", err)
 		}
-		content := string(data)
-		count := strings.Count(content, args.OldText)
-		if count == 0 {
-			return tool.Result{}, fmt.Errorf("未在 %s 中找到 old_text，请先用 read_file 确认原文", args.Path)
+		updated := string(data)
+		totalReplaced := 0
+		appliedOps := 0
+		for idx, op := range ops {
+			if op.OldText == *op.NewText {
+				continue
+			}
+			count := strings.Count(updated, op.OldText)
+			if count == 0 {
+				if multiMode {
+					return tool.Result{}, fmt.Errorf("未在 %s 中找到第 %d 项（edits[%d]）的 old_text，整文件未修改，请先用 read_file 确认原文", args.Path, idx+1, idx)
+				}
+				return tool.Result{}, fmt.Errorf("未在 %s 中找到 old_text，请先用 read_file 确认原文", args.Path)
+			}
+			if count > 1 && !op.ReplaceAll {
+				if multiMode {
+					return tool.Result{}, fmt.Errorf("第 %d 项（edits[%d]）的 old_text 在 %s 中出现 %d 次，整文件未修改，请提供更多上下文或设置 replace_all=true", idx+1, idx, args.Path, count)
+				}
+				return tool.Result{}, fmt.Errorf("old_text 在 %s 中出现 %d 次，请提供更多上下文，或设置 replace_all=true 替换全部", args.Path, count)
+			}
+			replaced := 1
+			if op.ReplaceAll {
+				replaced = count
+			}
+			updated = strings.Replace(updated, op.OldText, *op.NewText, replaced)
+			totalReplaced += replaced
+			appliedOps++
 		}
-		if count > 1 && !args.ReplaceAll {
-			return tool.Result{}, fmt.Errorf("old_text 在 %s 中出现 %d 次，请提供更多上下文，或设置 replace_all=true 替换全部", args.Path, count)
+		if totalReplaced == 0 {
+			return tool.TextResult("所有 edits 的 old_text 与 new_text 均相同，未做修改"), nil
 		}
-		replaced := 1
-		if args.ReplaceAll {
-			replaced = count
-		}
-		updated := strings.Replace(content, args.OldText, *args.NewText, replaced)
 		perm := info.Mode().Perm()
 		if perm == 0 {
 			perm = 0o644
@@ -371,7 +430,10 @@ func newEditFileTool(w *workspace) tool.Tool {
 		if closeErr != nil {
 			return tool.Result{}, fmt.Errorf("写入文件失败: %w", closeErr)
 		}
-		return tool.TextResult(fmt.Sprintf("已替换 %s 中 %d 处内容", args.Path, replaced)), nil
+		if multiMode {
+			return tool.TextResult(fmt.Sprintf("已按顺序应用 %d 项编辑，共替换 %s 中 %d 处内容", appliedOps, args.Path, totalReplaced)), nil
+		}
+		return tool.TextResult(fmt.Sprintf("已替换 %s 中 %d 处内容", args.Path, totalReplaced)), nil
 	})
 }
 

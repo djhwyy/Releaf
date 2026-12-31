@@ -104,8 +104,10 @@ func (m *Manager) AppendToolResultWithImages(id, name, content string, images []
 	return nil
 }
 
-// freezeFreshBudgets 在工具组闭合瞬间按当前可用预算为同批普通工具结果冻结首次展示上限，
-// 后续轮次保持字节级稳定不破坏 KV Cache；load_skill 独立豁免，旧结果仍交由 MicroCompact 折叠。
+// freezeFreshBudgets 在工具组闭合瞬间按当前可用预算冻结首次展示上限，后续轮次保持字节级稳定不破坏 KV Cache：
+// - load_skill 独立豁免，且默认不被自动压缩折叠或清理；
+// - 普通工具共享 24k/36k 批配额与注水分配；
+// - delegate_task 独立走 90% 自动压缩阈值通道：按体积从小到大贪心完整透出，仅压缩超出 90% 的剩余汇报。
 func (m *Manager) freezeFreshBudgets(ref int) {
 	rec := &m.records[ref-1]
 	resultCount := len(rec.Messages) - 1
@@ -113,45 +115,70 @@ func (m *Manager) freezeFreshBudgets(ref int) {
 		return
 	}
 	runeCounts := make([]int, resultCount)
-	normalSlots := make([]int, 0, resultCount)
-	totalDemand := 0
-	anyTruncated := false
+	ordinarySlots := make([]int, 0, resultCount)
+	delegateSlots := make([]int, 0, resultCount)
 	for idx := 0; idx < resultCount; idx++ {
 		msg := rec.Messages[idx+1]
 		if msg == nil || msg.Role != llm.RoleTool {
 			continue
 		}
-		count := utf8.RuneCountInString(msg.Content)
-		runeCounts[idx] = count
-		if msg.Name == "load_skill" {
+		runeCounts[idx] = utf8.RuneCountInString(msg.Content)
+		if msg.Name == loadSkillToolName {
 			continue
 		}
-		normalSlots = append(normalSlots, idx)
-		demand := min(count, inlineResultRunes)
-		totalDemand += demand
-		if count > inlineResultRunes {
-			anyTruncated = true
+		if msg.Name == delegateTaskToolName {
+			delegateSlots = append(delegateSlots, idx)
+			continue
 		}
+		ordinarySlots = append(ordinarySlots, idx)
 	}
-	if len(normalSlots) == 0 {
-		return
-	}
-	batchBudget := m.freshBatchBudget(ref, normalSlots, runeCounts)
-	if totalDemand <= batchBudget && !anyTruncated {
+	if len(ordinarySlots) == 0 && len(delegateSlots) == 0 {
 		return
 	}
 	budgets := make([]int, resultCount)
+	hasBudget := false
+
+	if len(ordinarySlots) > 0 {
+		if m.allocateOrdinaryFreshBudgets(ref, ordinarySlots, runeCounts, budgets) {
+			hasBudget = true
+		}
+	}
+	if len(delegateSlots) > 0 {
+		if m.allocateDelegateFreshBudgets(ref, rec, delegateSlots, runeCounts, budgets) {
+			hasBudget = true
+		}
+	}
+	if hasBudget {
+		rec.FreshBudgets = budgets
+	}
+}
+
+func (m *Manager) allocateOrdinaryFreshBudgets(ref int, ordinarySlots []int, runeCounts []int, budgets []int) bool {
+	totalDemand := 0
+	anyTruncated := false
+	for _, idx := range ordinarySlots {
+		count := runeCounts[idx]
+		totalDemand += min(count, inlineResultRunes)
+		if count > inlineResultRunes+freshTruncateMinSavingsRunes {
+			anyTruncated = true
+		}
+	}
+	batchBudget := m.freshBatchBudget(ref, ordinarySlots, runeCounts)
+	if totalDemand <= batchBudget && !anyTruncated {
+		return false
+	}
+	hasBudget := false
 	if totalDemand <= batchBudget {
-		for _, idx := range normalSlots {
-			if runeCounts[idx] > inlineResultRunes {
+		for _, idx := range ordinarySlots {
+			if runeCounts[idx] > inlineResultRunes+freshTruncateMinSavingsRunes {
 				budgets[idx] = inlineResultRunes
+				hasBudget = true
 			}
 		}
-		rec.FreshBudgets = budgets
-		return
+		return hasBudget
 	}
 	// 注水分配：小结果完整保留，超出均分额的大结果按剩余总额公平共享。
-	order := slices.Clone(normalSlots)
+	order := slices.Clone(ordinarySlots)
 	slices.SortFunc(order, func(left, right int) int {
 		leftDemand := min(runeCounts[left], inlineResultRunes)
 		rightDemand := min(runeCounts[right], inlineResultRunes)
@@ -166,16 +193,137 @@ func (m *Manager) freezeFreshBudgets(ref int) {
 		share := remaining / leftCount
 		demand := min(runeCounts[idx], inlineResultRunes)
 		if demand <= share {
-			if runeCounts[idx] > demand {
+			if runeCounts[idx] > demand+freshTruncateMinSavingsRunes {
 				budgets[idx] = demand
+				hasBudget = true
 			}
 			remaining -= demand
 		} else {
-			budgets[idx] = max(1, share)
-			remaining -= budgets[idx]
+			alloc := max(1, share)
+			if runeCounts[idx] > alloc+freshTruncateMinSavingsRunes {
+				budgets[idx] = alloc
+				hasBudget = true
+				remaining -= alloc
+			} else {
+				remaining -= min(remaining, runeCounts[idx])
+			}
 		}
 	}
-	rec.FreshBudgets = budgets
+	return hasBudget
+}
+
+// allocateDelegateFreshBudgets 为 delegate_task 汇报分配首次展示配额：
+// 开启自动压缩时以 threshold*90% 为上限，按体积从小到大贪心完整透出，剩余汇报共享余量（保底 minFreshResultRunes）；
+// 关闭自动压缩（threshold<=0）时退回 delegateFallbackBatchRunes 字兜底配额，保持相同的贪心策略。
+func (m *Manager) allocateDelegateFreshBudgets(ref int, rec *record, delegateSlots []int, runeCounts []int, budgets []int) bool {
+	hasBudget := false
+	markFull := func(idx int) {
+		if runeCounts[idx] > inlineResultRunes {
+			budgets[idx] = runeCounts[idx]
+			hasBudget = true
+		}
+	}
+	if m.threshold <= 0 {
+		order := slices.Clone(delegateSlots)
+		slices.SortFunc(order, func(left, right int) int {
+			if runeCounts[left] != runeCounts[right] {
+				return runeCounts[left] - runeCounts[right]
+			}
+			return left - right
+		})
+		usedRunes := 0
+		var overflow []int
+		for _, idx := range order {
+			if usedRunes+runeCounts[idx] <= delegateFallbackBatchRunes {
+				usedRunes += runeCounts[idx]
+				markFull(idx)
+			} else {
+				overflow = append(overflow, idx)
+			}
+		}
+		if len(overflow) > 0 {
+			remRunes := max(0, delegateFallbackBatchRunes-usedRunes)
+			share := remRunes / len(overflow)
+			for _, idx := range overflow {
+				alloc := max(minFreshResultRunes, share)
+				if runeCounts[idx] > alloc+freshTruncateMinSavingsRunes {
+					budgets[idx] = alloc
+					hasBudget = true
+				} else {
+					markFull(idx)
+				}
+			}
+		}
+		return hasBudget
+	}
+
+	targetTokens := m.threshold * delegateHeadroomPercent / 100
+	priorRefs := without(m.active.Refs, ref)
+	baseRawTokens := EstimateTokens(m.messages(priorRefs)) + m.overhead + EstimateTokens([]*llm.Message{rec.Messages[0]})
+	resultCount := len(rec.Messages) - 1
+	slotRawTokens := make([]int, resultCount)
+	for idx := 0; idx < resultCount; idx++ {
+		msg := rec.Messages[idx+1]
+		if msg == nil || msg.Role != llm.RoleTool {
+			continue
+		}
+		if msg.Name == delegateTaskToolName {
+			baseRawTokens += 4
+			slotRawTokens[idx] = EstimateTextTokens(msg.Content)
+			for _, img := range msg.Images {
+				slotRawTokens[idx] += estimateImageTokens(img)
+			}
+			continue
+		}
+		proj := visibleMessage(ref, idx+1, msg, false, budgets[idx])
+		baseRawTokens += EstimateTokens([]*llm.Message{proj})
+	}
+
+	order := slices.Clone(delegateSlots)
+	slices.SortFunc(order, func(left, right int) int {
+		if slotRawTokens[left] != slotRawTokens[right] {
+			return slotRawTokens[left] - slotRawTokens[right]
+		}
+		return left - right
+	})
+
+	usedRawTokens := 0
+	var overflow []int
+	for _, idx := range order {
+		if m.scaleTokens(baseRawTokens+usedRawTokens+slotRawTokens[idx]) <= targetTokens {
+			usedRawTokens += slotRawTokens[idx]
+			markFull(idx)
+		} else {
+			overflow = append(overflow, idx)
+		}
+	}
+	if len(overflow) == 0 {
+		return hasBudget
+	}
+
+	remScaled := max(0, targetTokens-m.scaleTokens(baseRawTokens+usedRawTokens))
+	remRaw := remScaled
+	if m.tokenScale > 0 {
+		remRaw = int(float64(remScaled) / m.tokenScale)
+	}
+	shareRawTokens := remRaw / len(overflow)
+	for _, idx := range overflow {
+		alloc := minFreshResultRunes
+		if shareRawTokens > 0 && slotRawTokens[idx] > 0 {
+			// 按该条汇报自身的中英文 token 密度将剩余 token 配额折算为字符数，避免低估英文或高估中文。
+			estRunes := shareRawTokens * runeCounts[idx] / slotRawTokens[idx]
+			if estRunes > alloc {
+				alloc = estRunes
+			}
+		}
+		if runeCounts[idx] > alloc+freshTruncateMinSavingsRunes {
+			budgets[idx] = alloc
+			hasBudget = true
+		} else {
+			markFull(idx)
+		}
+	}
+	return hasBudget
 }
 
 func (m *Manager) freshBatchBudget(ref int, normalSlots []int, runeCounts []int) int {
@@ -316,6 +464,32 @@ func (m *Manager) PinnedStats() (count, tokens int) {
 	return len(m.active.Pins), m.scaleTokens(EstimateTokens(m.messages(m.active.Pins)))
 }
 
+func isLoadSkillRecord(r record) bool {
+	for _, msg := range r.Messages[1:] {
+		if msg != nil && msg.Role == llm.RoleTool && msg.Name == loadSkillToolName {
+			return true
+		}
+	}
+	return false
+}
+
+// SkillStats 返回当前工作视图中默认保留的 load_skill 记录引用与估算 token 占用。
+func (m *Manager) SkillStats() (refs []int, tokens int) {
+	open := m.open()
+	for _, id := range m.active.Refs {
+		if id == open {
+			continue
+		}
+		if isLoadSkillRecord(m.records[id-1]) {
+			refs = append(refs, id)
+		}
+	}
+	if len(refs) == 0 {
+		return nil, 0
+	}
+	return refs, m.scaleTokens(EstimateTokens(m.messages(refs)))
+}
+
 type Edit struct {
 	Base    string `json:"base"`
 	Include []int  `json:"include"`
@@ -337,7 +511,25 @@ func (m *Manager) edit(e Edit, action string) (Mutation, error) {
 		}
 		v = m.versions[e.Restore-1].clone()
 	case e.Base == "fresh":
+		if strings.TrimSpace(e.Summary) == "" && len(e.Include) == 0 {
+			return Mutation{}, fmt.Errorf("使用 base=\"fresh\" 清空旧视图时，请通过 summary 写明已落盘路径、仍需引用的子 Agent agent_id/回执与待办项（或用 include 保留关键记录），避免清空后丢失上下文状态")
+		}
 		v = view{}
+		// base="fresh" 默认保留当前仍可见的 load_skill 记录（已卸载的不复活；显式 exclude 可卸载）。
+		for _, id := range m.active.Refs {
+			if id == open {
+				continue
+			}
+			if isLoadSkillRecord(m.records[id-1]) {
+				v.Refs = append(v.Refs, id)
+				if slices.Contains(m.active.Pins, id) {
+					v.Pins = append(v.Pins, id)
+				}
+				if slices.Contains(m.active.Folded, id) {
+					v.Folded = append(v.Folded, id)
+				}
+			}
+		}
 	case e.Base == "" || e.Base == "current":
 	default:
 		return Mutation{}, fmt.Errorf("未知的 base: %s", e.Base)
@@ -543,7 +735,7 @@ type CompactOutcome struct {
 	CandidateTokens int
 }
 
-// MicroCompact 是一级零模型调用压缩：把保留窗口之前未固定的较大工具回执（>2KB）在视图层折叠为首尾预览；
+// MicroCompact 是一级零模型调用压缩：把保留窗口之前未固定且非 load_skill 的较大工具回执（>2KB）在视图层折叠为首尾预览；
 // 当 allowFoldUser 为 true（即当前 Agent 具备 context_read 回读能力）时，也折叠保留窗口之前的超长用户消息（>32KB）。
 // 原文不受影响，可通过 context_read 读取或通过 restore / include 还原。
 func (m *Manager) MicroCompact(keep int, allowFoldUser bool) (Mutation, bool) {
@@ -570,7 +762,7 @@ func (m *Manager) MicroCompact(keep int, allowFoldUser bool) (Mutation, bool) {
 		var foldedMsgs []*llm.Message
 		canFold := false
 		for slot, msg := range r.Messages {
-			if len(msg.Images) > 0 || (msg.Role == llm.RoleTool && exceedsRunes(msg.Content, microCompactMinRunes)) {
+			if len(msg.Images) > 0 || (msg.Role == llm.RoleTool && msg.Name != loadSkillToolName && exceedsRunes(msg.Content, microCompactMinRunes)) {
 				canFold = true
 			}
 			foldedMsgs = append(foldedMsgs, visibleMessage(id, slot, msg, true, r.freshBudgetFor(slot)))
@@ -641,7 +833,7 @@ func (m *Manager) AutoCompactWith(ctx context.Context, opts CompactOptions, summ
 		if r.Messages[0].Role == llm.RoleUser || id == m.open() {
 			continue
 		}
-		if slices.Contains(m.active.Pins, id) {
+		if slices.Contains(m.active.Pins, id) || isLoadSkillRecord(r) {
 			pinnedBeforeCut++
 			continue
 		}
@@ -719,14 +911,19 @@ func (m *Manager) selectSummaryBatch(ids []int, maxChars int) (selected []int, s
 
 func (m *Manager) compactContextBrief() string {
 	var b strings.Builder
-	var users, pins []int
-	for _, id := range m.active.Refs {
-		if m.records[id-1].Messages[0].Role == llm.RoleUser {
-			users = append(users, id)
-		}
-	}
+	var users, pins, skills []int
+	pinned := map[int]bool{}
 	for _, id := range m.active.Pins {
 		pins = append(pins, id)
+		pinned[id] = true
+	}
+	for _, id := range m.active.Refs {
+		r := m.records[id-1]
+		if r.Messages[0].Role == llm.RoleUser {
+			users = append(users, id)
+		} else if !pinned[id] && isLoadSkillRecord(r) {
+			skills = append(skills, id)
+		}
 	}
 	if len(users) > 0 {
 		b.WriteString("[用户目标与后续纠正（原文自动保留，仅作取舍依据，勿重复复述）]\n")
@@ -738,6 +935,12 @@ func (m *Manager) compactContextBrief() string {
 	if len(pins) > 0 {
 		b.WriteString("[已固定保留的证据（原文保留，仅作衔接参考）]\n")
 		for _, id := range pins {
+			fmt.Fprintf(&b, "- %s\n", m.label(id))
+		}
+	}
+	if len(skills) > 0 {
+		b.WriteString("[默认保留的 load_skill 规范记录（原文保留，仅作衔接参考）]\n")
+		for _, id := range skills {
 			fmt.Fprintf(&b, "- %s\n", m.label(id))
 		}
 	}

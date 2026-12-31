@@ -28,7 +28,7 @@ type bashArgs struct {
 func newBashTool(w *workspace) tool.Tool {
 	spec := tool.Spec{
 		Name:        "bash",
-		Description: fmt.Sprintf("在工作目录下执行 shell 命令（sh -c）。返回 stdout、stderr 与退出码；单次输出上限 %d 字节（超限时保留首尾并省略中间），默认超时 %d 秒（最大 %d 秒）。", maxBashOutput, defaultBashTimeout, maxBashTimeout),
+		Description: fmt.Sprintf("在工作目录下执行 shell 命令（sh -c）。返回 stdout、stderr 与退出码；单次输出上限 %d 字节（超限时保留首尾并省略中间），默认超时 %d 秒（最大 %d 秒）。常规文本文件的读取、新建与局部修改优先使用 read_file / write_file / edit_file（单文件多处替换可用 edits），避免默认用 bash 拼 sed、cat <<EOF 或 python3 替换脚本；需要运行命令、测试构建、程序化处理结构化数据，或专用文件工具受限/不适用（如超大文件分段读取、跨多文件批量正则变换或编辑工具无法处理）时再使用 bash。", maxBashOutput, defaultBashTimeout, maxBashTimeout),
 		Parameters: tool.ObjectSchema(map[string]any{
 			"command":         tool.StringProp("要执行的 shell 命令"),
 			"timeout_seconds": tool.IntProp(fmt.Sprintf("超时时间（秒），默认 %d，最大 %d", defaultBashTimeout, maxBashTimeout)),

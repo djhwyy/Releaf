@@ -11,20 +11,26 @@ import (
 )
 
 // 按 Unicode 字符数控制单条回执内联上限，避免中文因 UTF-8 3 字节/字被过早折叠；
-// load_skill 返回的是模型显式请求的规范说明，给予更宽松的内联上限，减少无意义的翻页轮次。
+// load_skill 返回的是模型显式请求的规范说明，给予 64k 宽松上限；
+// delegate_task 返回的是子 Agent 提炼后的汇报，在闭合时按自动压缩阈值 90% 水位优先完整透出，仅压缩超出部分。
 const (
-	inlineResultRunes       = 24000
-	skillInlineResultRunes  = 64000
-	batchFreshResultRunes   = 36000
-	minFreshResultRunes     = 4000
-	minFreshBatchFloorCap   = 12000
-	freshTailMaxRunes       = 4000
-	microCompactMinRunes    = 2000
-	previewEdgeRunes        = 256
+	loadSkillToolName            = "load_skill"
+	delegateTaskToolName         = "delegate_task"
+	inlineResultRunes            = 24000
+	skillInlineResultRunes       = 64000
+	batchFreshResultRunes        = 36000
+	delegateFallbackBatchRunes   = 96000
+	delegateHeadroomPercent      = 90
+	minFreshResultRunes          = 4000
+	minFreshBatchFloorCap        = 12000
+	freshTruncateMinSavingsRunes = 2000
+	freshTailMaxRunes            = 4000
+	microCompactMinRunes         = 2000
+	previewEdgeRunes             = 256
 )
 
 func inlineLimitForTool(name string) int {
-	if name == "load_skill" {
+	if name == loadSkillToolName {
 		return skillInlineResultRunes
 	}
 	return inlineResultRunes
@@ -69,7 +75,7 @@ func visibleMessage(ref, slot int, msg *llm.Message, folded bool, freshBudget in
 			}
 		}
 	case llm.RoleTool:
-		if folded && exceedsRunes(msg.Content, microCompactMinRunes) {
+		if folded && msg.Name != loadSkillToolName && exceedsRunes(msg.Content, microCompactMinRunes) {
 			head, headCount, tail, _, omittedBytes := runeHeadTail(msg.Content, previewEdgeRunes, previewEdgeRunes)
 			if omittedBytes > 0 {
 				out.Content = fmt.Sprintf(
@@ -80,12 +86,12 @@ func visibleMessage(ref, slot int, msg *llm.Message, folded bool, freshBudget in
 				)
 				changed = true
 			}
-		} else if !folded {
+		} else if !folded || msg.Name == loadSkillToolName {
 			limit := freshBudget
 			if limit <= 0 {
 				limit = inlineLimitForTool(msg.Name)
 			}
-			if exceedsRunes(msg.Content, limit) {
+			if exceedsRunes(msg.Content, limit+freshTruncateMinSavingsRunes) {
 				headLimit, tailLimit := freshHeadTailLimits(limit)
 				head, headCount, tail, tailCount, omittedBytes := runeHeadTail(msg.Content, headLimit, tailLimit)
 				if omittedBytes > 0 {

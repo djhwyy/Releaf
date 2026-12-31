@@ -335,3 +335,147 @@ func TestMicroCompactFoldsImagesAndRestoresOnInclude(t *testing.T) {
 		t.Fatalf("include 固定后应恢复原始图片: %+v", unfolded[2])
 	}
 }
+
+func TestDelegateTaskBatchBudgetAndSmallOverflowNoMicroTruncation(t *testing.T) {
+	// 1. 开启自动压缩且总上下文 <= 阈值 90%：4 份总计 120k 字（超旧 96k 上限）的 delegate_task 汇报应全部完整透出
+	mFull := New()
+	mFull.SetBudget(272000, 10000)
+	mFull.AppendUser("并行调研 4 个模块")
+	fullReports := []string{
+		"报告A：" + strings.Repeat("甲", 30000),
+		"报告B：" + strings.Repeat("乙", 35000),
+		"报告C：" + strings.Repeat("丙", 35000),
+		"报告D：" + strings.Repeat("丁", 20000),
+	}
+	mFull.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+		{ID: "d1", Function: llm.FunctionCall{Name: "delegate_task"}},
+		{ID: "d2", Function: llm.FunctionCall{Name: "delegate_task"}},
+		{ID: "d3", Function: llm.FunctionCall{Name: "delegate_task"}},
+		{ID: "d4", Function: llm.FunctionCall{Name: "delegate_task"}},
+	}})
+	for i, rep := range fullReports {
+		if err := mFull.AppendToolResult(fmt.Sprintf("d%d", i+1), "delegate_task", rep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	msgs := mFull.Messages()
+	for i, rep := range fullReports {
+		if msgs[i+2].Content != rep {
+			t.Fatalf("不超过阈值 90%% 时，delegate_task 报告 #%d 应完整透出: got len=%d want len=%d", i+1, len(msgs[i+2].Content), len(rep))
+		}
+	}
+	// 快照往返后仍应完整透出，不退回 24k 截断
+	snap, err := mFull.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoredFull := New()
+	if err := restoredFull.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	if restoredFull.Messages()[3].Content != fullReports[1] {
+		t.Fatal("快照恢复后 delegate_task 全量透出预算未保持一致")
+	}
+
+	// 2. 超出阈值 90% 时：按体积从小到大贪心保全量，巨无霸放第一位也不挤爆后面的中小报告，仅压缩巨无霸并保留剩余配额首尾
+	mOver := New()
+	mOver.SetBudget(100000, 15000) // 90% = 90k tokens，扣 15k overhead 后余约 75k tokens
+	mOver.AppendUser("超 90% 贪心拆分")
+	giant := "巨无霸首" + strings.Repeat("巨", 60000) + "巨无霸尾" // ~78k tokens
+	sA := "小报A" + strings.Repeat("甲", 10000)             // ~13k tokens
+	sB := "小报B" + strings.Repeat("乙", 15000)             // ~19.5k tokens
+	sC := "小报C" + strings.Repeat("丙", 20000)             // ~26k tokens (三份合计 ~58.5k <= 75k)
+	mOver.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+		{ID: "g1", Function: llm.FunctionCall{Name: "delegate_task"}},
+		{ID: "g2", Function: llm.FunctionCall{Name: "delegate_task"}},
+		{ID: "g3", Function: llm.FunctionCall{Name: "delegate_task"}},
+		{ID: "g4", Function: llm.FunctionCall{Name: "delegate_task"}},
+	}})
+	for i, rep := range []string{giant, sA, sB, sC} {
+		if err := mOver.AppendToolResult(fmt.Sprintf("g%d", i+1), "delegate_task", rep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	overMsgs := mOver.Messages()
+	for idx, want := range map[int]string{3: sA, 4: sB, 5: sC} {
+		if overMsgs[idx].Content != want {
+			t.Fatalf("中小报告 slot=%d 应完整透出而非被巨无霸挤爆: got len=%d", idx, len(overMsgs[idx].Content))
+		}
+	}
+	if !strings.Contains(overMsgs[2].Content, "首次展示保留首部") || !strings.Contains(overMsgs[2].Content, "巨无霸首") || !strings.Contains(overMsgs[2].Content, "巨无霸尾") {
+		t.Fatalf("超限的巨无霸报告应被压缩为首尾预览而非全量或压成 256 字: %s", overMsgs[2].Content[:min(220, len(overMsgs[2].Content))])
+	}
+	// 剩余约 16k tokens 折合 ~12k 中文字符，应显著大于 4000 字保底
+	if len([]rune(overMsgs[2].Content)) < 8000 || len([]rune(overMsgs[2].Content)) > 18000 {
+		t.Fatalf("超限巨无霸应分得距 90%% 的剩余配额，实际 runes=%d", len([]rune(overMsgs[2].Content)))
+	}
+
+	// 3. 混合批次隔离：同轮混含普通大工具（afs_cat 60k）与 delegate_task（40k）时，普通工具仍受 24k 限制，delegate_task 完整透出
+	mMix := New()
+	mMix.SetBudget(272000, 10000)
+	mMix.AppendUser("混合批次")
+	bigAFS := "AFS首" + strings.Repeat("数", 60000) + "AFS尾"
+	bigDel := "汇报首" + strings.Repeat("报", 40000) + "汇报尾"
+	mMix.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+		{ID: "x1", Function: llm.FunctionCall{Name: "afs_cat"}},
+		{ID: "x2", Function: llm.FunctionCall{Name: "delegate_task"}},
+	}})
+	_ = mMix.AppendToolResult("x1", "afs_cat", bigAFS)
+	_ = mMix.AppendToolResult("x2", "delegate_task", bigDel)
+	mixMsgs := mMix.Messages()
+	if !strings.Contains(mixMsgs[2].Content, "首次展示保留首部 20000 字与尾部 4000 字") {
+		t.Fatalf("混合批次中普通大工具仍应受 24k 上限约束，不应借道 90%% 通道: %s", mixMsgs[2].Content[:min(220, len(mixMsgs[2].Content))])
+	}
+	if mixMsgs[3].Content != bigDel {
+		t.Fatalf("混合批次中 90%% 水位内的 delegate_task 汇报应完整透出")
+	}
+
+	// 4. 关闭自动压缩（threshold<=0）兜底：总上限 96k 字，4 个 40k 报告按贪心保全 2 个（80k），剩余 2 个共享余量 16k（各 8k）
+	mBig := New()
+	mBig.AppendUser("并行超长汇报")
+	r40 := strings.Repeat("长", 40000)
+	mBig.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+		{ID: "b1", Function: llm.FunctionCall{Name: "delegate_task"}},
+		{ID: "b2", Function: llm.FunctionCall{Name: "delegate_task"}},
+		{ID: "b3", Function: llm.FunctionCall{Name: "delegate_task"}},
+		{ID: "b4", Function: llm.FunctionCall{Name: "delegate_task"}},
+	}})
+	for i := 1; i <= 4; i++ {
+		if err := mBig.AppendToolResult(fmt.Sprintf("b%d", i), "delegate_task", r40); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bigMsgs := mBig.Messages()
+	if bigMsgs[2].Content != r40 || bigMsgs[3].Content != r40 {
+		t.Fatal("无阈值兜底 96k 时，前 2 个 40k 汇报（共 80k）应完整透出")
+	}
+	for i := 4; i <= 5; i++ {
+		if !strings.Contains(bigMsgs[i].Content, "首次展示保留首部 6400 字与尾部 1600 字") {
+			t.Fatalf("无阈值兜底剩余 2 个汇报应共享余量 16k（各 8k）: %s", bigMsgs[i].Content[:min(220, len(bigMsgs[i].Content))])
+		}
+	}
+
+	// 5. 仅超出预算不足 2000 字的结果免于碎截断：
+	// 5a) 正常单条 25,500 字（超出 24,000 仅 1,500 字）直接完整保留
+	mSmall := New()
+	mSmall.AppendUser("防碎截断")
+	near24k := "首" + strings.Repeat("x", 25498) + "尾"
+	mSmall.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "n1", Function: llm.FunctionCall{Name: "bash"}}}})
+	if err := mSmall.AppendToolResult("n1", "bash", near24k); err != nil {
+		t.Fatal(err)
+	}
+	if mSmall.Messages()[2].Content != near24k {
+		t.Fatalf("仅超出 24k 上限 1500 字的结果不应触发碎截断")
+	}
+
+	// 5b) 紧预算下（保底 4,000 字）5,600 字的 bash 输出（仅多 1,600 字）免于截断，避免次轮立刻 context_read
+	mSmall.SetBudget(20000, 18000)
+	nearTight := "紧首" + strings.Repeat("y", 5596) + "紧尾"
+	mSmall.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "n2", Function: llm.FunctionCall{Name: "bash"}}}})
+	if err := mSmall.AppendToolResult("n2", "bash", nearTight); err != nil {
+		t.Fatal(err)
+	}
+	if mSmall.Messages()[4].Content != nearTight {
+		t.Fatalf("紧预算下仅多出 1600 字的 bash 输出不应被碎截断: %s", mSmall.Messages()[4].Content[:min(200, len(mSmall.Messages()[4].Content))])
+	}
+}

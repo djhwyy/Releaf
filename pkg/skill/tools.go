@@ -29,7 +29,8 @@ func RegisterTools(r *tool.Registry, set *Set) error {
 	loadTool := tool.NewFuncTool(tool.Spec{
 		Name: "load_skill",
 		Description: "按名称加载一个 skill 的完整说明（SKILL.md 正文）到当前上下文中；也可以通过 resource 参数读取该技能目录内的参考资料（相对路径，例如 references/guide.md）。" +
-			"加载后请按照 skill 中的步骤与约束完成任务。",
+			"加载后请按照 skill 中的步骤与约束完成任务。" +
+			"已加载的 load_skill 结果默认不会被自动压缩、微压缩折叠或 context_edit(base=\"fresh\") 清除，无需重复加载；只有显式调用 context_edit 的 exclude 才会卸载对应 skill 内容。",
 		Parameters: tool.ObjectSchema(map[string]any{
 			"name":     tool.StringProp("要加载的 skill 名称（可从系统提示的可用 Skills 列表或 list_skills 获取）"),
 			"resource": tool.StringProp("可选：要读取的技能目录内参考文件相对路径，例如 references/guide.md；不传则加载技能主说明"),

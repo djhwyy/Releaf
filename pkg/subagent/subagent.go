@@ -203,7 +203,7 @@ func (m *Manager) PromptSection() string {
 		fmt.Fprintf(&b, "- %s: %s\n", name, oneLine(t.Description))
 	}
 	b.WriteString("使用建议：在 task 中写清目标、约束、已有信息与期望输出；inherit_context=true 会复制调用前的工作视图、可检索原文和历史版本（不含未闭合的工具轮），false 则子 Agent 从空上下文开始。")
-	b.WriteString("简单小任务直接完成，不必为了并行而拆碎；但面对跨多仓库/多模块、多份长文档或大批量独立调研、核验与独立文件撰写时，默认优先拆成互不重叠的均衡分片同轮并行下发给子 Agent（调研优先用 explorer 且 inherit_context=false），既显著压缩墙上耗时，也把检索噪声隔离在子上下文中。若分片涉及写不同文件，须先明确各自文件边界与命名/引用约定，再由你统一汇总核对跨文件一致性，绝不让多个子 Agent 并发修改同一文件。")
+	b.WriteString("简单小任务直接完成，不必为了并行而拆碎；但面对跨多仓库/多模块、多份长文档，或大批量独立调研、核验、独立文件撰写以及按独立文件拆分的批量修复/修订时，默认优先拆成互不重叠的均衡分片同轮并行下发给子 Agent（调研优先用 explorer 且 inherit_context=false；独立文件撰写与批量修复按文件边界拆给 coder（代码改动）或 general（文档/资料修订）），既显著压缩墙上耗时，也避免在高上下文下单线程逐项串行磨改。若分片涉及写不同文件，须先明确各自文件边界与命名/引用约定，再由你统一汇总核对跨文件一致性，绝不让多个子 Agent 并发修改同一文件。但对于存在产物修改与最终状态强依赖的上下游阶段（例如上游修改或修复仍可能改动文件/状态，下游全量测试、独立审查或最终验收依赖稳定产物时），严禁抢跑并行，必须等上游全部收敛且确认不再改动产物后再启动下游阶段，避免下游全量作废返工。")
 	fmt.Fprintf(&b, "单层最多同时运行 %d 个子 Agent（超出自动排队），并行拆分时按不超过 %d 个均衡分片即可，既吃满并发又避免过度切碎。若接下来没有其他独立工作可做、只想等待子 Agent 结果，直接省略 background（可在同一轮并行下发多个同步 delegate_task）；仅在准备并行推进主线任务时才使用 background=true，避免用 job_wait 反复空转轮询。", m.maxConcurrent, m.maxConcurrent)
 	b.WriteString("普通子 Agent 返回的结果会附带 agent_id；若需向刚处理过同一资料、文件或模块的子 Agent 追问遗漏细节或延续分析，优先传入 resume_agent_id 复用其已有上下文与归档，避免重复拉取或重查相同内容。仅当任务明确要求在全新独立上下文中验证（如独立审查或无先验背景的隔离测试）时，才必须新建子 Agent 而不传 resume_agent_id。")
 	if _, ok := m.types[TypeContextRecovery]; ok {
@@ -564,7 +564,7 @@ func (m *Manager) systemPrompt(t Type, depth int, canDelegate bool) string {
 	if canDelegate {
 		fmt.Fprintf(&b, "- 当前为第 %d/%d 层子 Agent，可用 delegate_task 将大批量独立只读检索或分片核验并行下发给下级子 Agent（到达第 %d 层后不可再嵌套，单层最多同时运行 %d 个）；最终结论与文件写入由你统一收口，避免多个下级并发修改同一文件。\n", depth, m.maxDepth, m.maxDepth, m.maxConcurrent)
 		if t.Name == TypeReviewer {
-			fmt.Fprintf(&b, "- 面对跨多个模块/仓库或大批量独立断言的审查核验时，优先先盘点待核查清单，再按模块/来源拆成不超过 %d 个独立分片、同轮并行下发只读 explorer 子 Agent 回查原始证据（要求返回精确位置与原文摘录），再由你复核关键边界并统一汇总裁决，避免自己单线程串行跑上百轮。\n", m.maxConcurrent)
+			fmt.Fprintf(&b, "- 面对跨多个模块/仓库或大批量独立断言的审查核验时，优先先盘点待核查清单，再按模块/目录或信息源（含本地代码仓与外部资料）拆成不超过 %d 个独立分片、同轮并行下发只读 explorer 子 Agent 回查原始证据（要求返回精确位置与原文摘录），再由你复核关键边界并统一汇总裁决，避免自己单线程串行跑上百轮。\n", m.maxConcurrent)
 		}
 	} else {
 		b.WriteString("- 不要尝试再次下发子 Agent（你不会获得 delegate_task 工具）。\n")

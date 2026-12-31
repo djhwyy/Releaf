@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -13,12 +14,12 @@ import (
 )
 
 const Guidance = `你决定下一轮需要看到哪些证据。收到用户纠正、原假设被证伪或切换阶段时，判断：留下这些记录会帮助下一步，还是容易让你误用旧结论？后者应主动整理，不用等自动压缩；视图仍清楚就直接推进，不必按轮数整理。
-- 启用自动压缩时，达到阈值会尝试把较早的记录换成摘要。摘要可能省略下一步要用的细节，原文仍可回查。重要证据可能被概括时，主动用 context_edit 固定原记录，或摘记关键数值、原话和 rN。每轮的输入估算是成本参考，阈值不是模型窗口上限，不必只为降低数字而编辑。
+- 启用自动压缩时，达到阈值会尝试把较早的记录折叠或换成摘要。摘要可能省略下一步要用的细节，原文仍可回查。已加载的 load_skill 规范记录默认不会被自动折叠或自动压缩，无需重复加载；只有你通过 context_edit 显式 exclude 对应 rN 时才会卸载该 skill 内容。其他重要证据可能被概括时，主动用 context_edit 固定原记录，或摘记关键数值、原话和 rN。每轮的输入估算是成本参考，阈值不是模型窗口上限，不必只为降低数字而编辑。
 - 用户原话始终保留，以最新纠正为准。区分“以后不要再做”与“此前的证据不适用”。例如用户要求以新克隆的仓库为准，旧副本的正文容易与新证据混淆：可记下旧来源、为何不采用和接下来以什么为准，再移出旧正文。仍有效的约束、反例或失败原因不要一并丢掉。
 - 已知 rN 就用 context_read 核对所需片段；未知引用用 context_inspect 搜关键词，照抄返回的 rN（命中时会附带 result、offset 与上下文片段）。大回执默认保留首尾预览，可按 ref、result 分页读原文；若需对超大 JSON/日志用 python3、jq、grep 做完整统计或解析，可用 context_export 导出到工作目录内的临时文件再处理，不要去查找宿主会话日志文件。只为核对一次不必 include；只有后续需要反复直接看到的记录才 include 固定，后续不再需要固定时可用 unpin 解除。
 - 优先局部 context_edit：exclude 只移出工作视图，归档原文仍可回查。一个 rN 可能包含同批多个回执，不能只 exclude 其中一项。若长结果中仅几项有用，先核对同组其他回执；可在一次编辑中用 summary 保留关键原话、数值及其来源（rN，必要时注明 result 序号），再 exclude 整组。若同组还有必须直接看到的原始证据，就保留该组。摘要是你的笔记，请区分观测与推断。
 - 长任务完成一个阶段并已把关键结论与证据细节完整落盘到本地工作文件（例如底稿/笔记）后，可用 context_edit 将已消化的原始查阅记录移出视图，只保留精炼摘要与关键引用 rN，避免主视图随轮次线性膨胀；未充分落盘前不要过早整批清空，以免后续反复派 context_recovery 大范围重翻归档。已落盘的结论优先直接用 read_file 回读工作文件，context_recovery 只用于定点查回底稿漏记的原始细节。
-- 需要一次性清理大量旧记录（例如超过 10 条）或当前视图大部分已不适用时，优先用 base="fresh" 配合少量 include 留下关键证据与后续仍需持续遵循的 Skill 规范记录（避免移出后反复重新 load_skill），并用 summary 交代未解决事项与下一步，比手工罗列几十个 exclude 编号更可靠。仅记录进度或阶段小结请使用 update_plan 或写入本地文件，不要只传 summary 而不做任何移出/固定/恢复操作（无视图变动会被拒绝）。大幅编辑可先 preview=true；看到预览再决定是否提交。context_edit 必须单独调用。核对编辑回执，误选可用 restore 指定编辑前的 vN；恢复视图不撤销外部操作。`
+- 日常瘦身优先使用 exclude 精确移出已消化的旧大工具结果，保持当前工作台连续；仅在阶段切换、阶段成果已完整落盘到本地文件且视图中绝大多数记录均不再适用时，才使用 base="fresh"。base="fresh" 只默认保留用户原话、update_plan 计划板与当前仍可见的 load_skill 规范记录（无需手工 include 或重新 load_skill，卸载时显式 exclude），会移出对话中的普通记录与子 Agent 回执——因此调用 base="fresh" 时，须在 summary 中保留后续仍需引用或续聊的 agent_id、关键路径/版本标识与未完成细节（或用 include 保留对应 rN），避免清空后反复捞回执或返工。仅记录进度或阶段小结请使用 update_plan 或写入本地文件，不要只传 summary 而不做任何移出/固定/恢复操作（无视图变动会被拒绝）。大幅编辑可先 preview=true；看到预览再决定是否提交。context_edit 必须单独调用。核对编辑回执，误选可用 restore 指定编辑前的 vN；恢复视图不撤销外部操作。`
 
 func ToolNames() []string {
 	return []string{"context_inspect", "context_read", "context_edit", "context_export"}
@@ -37,11 +38,11 @@ func bind[T any](spec tool.Spec, fn func(T) (string, error)) tool.Tool {
 	})
 }
 func Tools(m *Manager) []tool.Tool {
-	return append(m.historyReaders("context_"), bind(tool.Spec{Name: "context_edit", Description: "调用 context_edit 时，它必须是本轮唯一的工具调用（含预览和恢复）；同轮重复调用或与其他工具混用，整批都不会执行。原子编辑下一轮的工作视图；工具调用与全部结果成组保留。用户消息及正在执行的工具轮不能移除。必须产生实际视图变动（移出、固定、取消固定或恢复），不可仅传 summary 追加笔记。回执给出本次编辑之前的版本号。", Parameters: tool.ObjectSchema(map[string]any{
-		"base":    map[string]any{"type": "string", "enum": []string{"current", "fresh"}, "description": "默认在现有视图修改；fresh 从用户原话开始重组"},
-		"include": tool.ArrayProp("原样保留的记录号，例如 r18", "string"), "exclude": tool.ArrayProp("整组移出的记录号，例如 r21", "string"),
+	return append(m.historyReaders("context_"), bind(tool.Spec{Name: "context_edit", Description: "调用 context_edit 时，它必须是本轮唯一的工具调用（含预览和恢复）；同轮重复调用或与其他工具混用，整批都不会执行。原子编辑下一轮的工作视图；工具调用与全部结果成组保留。用户消息及正在执行的工具轮不能移除。已加载的 load_skill 记录在自动压缩与 base=\"fresh\" 时默认保留不被压缩，只有显式 exclude 才会卸载。必须产生实际视图变动（移出、固定、取消固定或恢复），不可仅传 summary 追加笔记。回执给出本次编辑之前的版本号。", Parameters: tool.ObjectSchema(map[string]any{
+		"base":    map[string]any{"type": "string", "enum": []string{"current", "fresh"}, "description": "默认 current 在现有视图局部修改；仅在阶段切换且成果已落盘时用 fresh（自动保留用户原话、计划板与可见 load_skill，其余记录须靠 summary 交接或 include 保留）"},
+		"include": tool.ArrayProp("原样保留的记录号，例如 r18", "string"), "exclude": tool.ArrayProp("整组移出的记录号，例如 r21；日常瘦身优先用 exclude 精确移出已消化的大结果，或显式卸载不再需要的 load_skill。仅在阶段切换、产物已落盘且绝大多数记录均不再适用时才改用 base=\"fresh\"", "string"),
 		"unpin":   tool.ArrayProp("取消固定但仍留在工作视图中的记录号，例如 r18；之后可参与自动压缩", "string"),
-		"summary": tool.StringProp("可选：配合 base=\"fresh\"、exclude、include 或 unpin 一起记录结论、失败证据与下一步；不可脱离视图变动单独使用"), "restore": tool.StringProp("恢复编辑前版本，例如 v3；保留后来的用户消息"), "preview": tool.BoolProp("只预览差异，不提交编辑"),
+		"summary": tool.StringProp("配合 base=\"fresh\"、exclude、include 或 unpin 记录结论、失败证据与下一步（用 fresh 时一并交接关键路径/版本标识、仍需引用的 agent_id 与未完成细节）；不可脱离视图变动单独使用"), "restore": tool.StringProp("恢复编辑前版本，例如 v3；保留后来的用户消息"), "preview": tool.BoolProp("只预览差异，不提交编辑"),
 	})}, m.editTool))
 }
 
@@ -51,12 +52,12 @@ func (m *Manager) RecoveryTools() []tool.Tool { return m.historyReaders("parent_
 
 func (m *Manager) historyReaders(prefix string) []tool.Tool {
 	return []tool.Tool{
-		bind(tool.Spec{Name: prefix + "inspect", Description: `搜索原始记录（含已移出工作视图的记录），按新到旧返回 r 引用；传入 query 时同时返回命中的 result 序号、字符 offset 与上下文片段。首次调用传 {} 或 {"query":"read_file"} 即可。无需筛选时省略 before、version、source_of、status，不填空字符串或猜测编号。`, Parameters: tool.ObjectSchema(map[string]any{
+		bind(tool.Spec{Name: prefix + "inspect", Description: `搜索原始记录（含已移出工作视图的记录），按新到旧返回 r 引用；传入 query 时会自动解码 JSON 工具参数（无需反斜杠转义）并列出同组内命中的 result 序号、调用参数或正文 offset 与上下文片段。首次调用传 {} 或 {"query":"read_file"} 即可。无需筛选时省略 before、version、source_of、status，不填空字符串或猜测编号。`, Parameters: tool.ObjectSchema(map[string]any{
 			"query": tool.StringProp("正文、参数、工具名的关键词"), "before": tool.StringProp("翻页游标，例如 r18"), "limit": tool.IntProp("条数，默认 10，最多 30"),
 			"version": tool.StringProp("只看指定版本中可见的记录，例如 v3"), "source_of": tool.StringProp("摘要引用，例如 r23；列出它替代的记录"),
 			"status": tool.StringEnumProp("按视图状态筛选：all（默认）、visible（当前可见）、archived（已移出）、pinned（已固定）", "all", "visible", "archived", "pinned"),
 		})}, m.inspect),
-		bind(tool.Spec{Name: prefix + "read", Description: "读取一组原始记录的片段；结果作为普通工具结果进入当前对话，不会固定该记录。", Parameters: tool.ObjectSchema(map[string]any{
+		bind(tool.Spec{Name: prefix + "read", Description: "读取一组原始记录的片段；结果作为普通工具结果进入当前对话，不会固定该记录。指定 result 时头部会附带对应调用的参数摘要。", Parameters: tool.ObjectSchema(map[string]any{
 			"ref": tool.StringProp("记录号，例如 r18"), "result": tool.IntProp("可选：回执给出的组内结果序号，从 1 开始。指定后只读该条结果原文"), "offset": tool.IntProp("字符偏移，从 0 开始"), "limit": tool.IntProp("字符数，默认 4000，最多 16000"),
 		}, "ref")}, m.read),
 	}
@@ -90,6 +91,9 @@ func (m *Manager) inspect(a inspectArgs) (string, error) {
 	fmt.Fprintf(&b, "请求估算 token=%d；自动压缩阈值=%d；记录数=%d", m.scaleTokens(rawReqTokens), m.threshold, len(m.records))
 	if pinCount, pinTokens := m.PinnedStats(); pinCount > 0 {
 		fmt.Fprintf(&b, "；固定记录=%d（~%d tokens）", pinCount, pinTokens)
+	}
+	if skillRefs, skillTokens := m.SkillStats(); len(skillRefs) > 0 {
+		fmt.Fprintf(&b, "；默认保留 Skill=%s（~%d tokens，仅显式 exclude 卸载）", formatRefList(skillRefs), skillTokens)
 	}
 	if len(m.versions) > 0 {
 		fmt.Fprintf(&b, "；可恢复 v1 至 v%d", len(m.versions))
@@ -146,12 +150,11 @@ func (m *Manager) inspect(a inspectArgs) (string, error) {
 			}
 		}
 		r := m.records[i]
-		var matchSlot, matchOffset int
-		var matchSnippet string
+		var hits []inspectHit
+		var omittedHits int
 		if a.Query != "" {
-			var found bool
-			matchSlot, matchOffset, matchSnippet, found = findMatch(r.Messages, a.Query)
-			if !found {
+			hits, omittedHits = findMatches(r.Messages, a.Query)
+			if len(hits) == 0 {
 				continue
 			}
 		}
@@ -165,13 +168,23 @@ func (m *Manager) inspect(a inspectArgs) (string, error) {
 		}
 		if pinned[id] || r.Messages[0].Role == llm.RoleUser {
 			status = "受保护"
+		} else if visible[id] && isLoadSkillRecord(r) {
+			status = "可见(Skill默认保留)"
 		}
 		fmt.Fprintf(&b, "%s | %s | ~%d tokens\n", m.label(id), status, m.scaleTokens(EstimateTokens(m.messages([]int{id}))))
 		if a.Query != "" {
-			if matchSlot > 0 {
-				fmt.Fprintf(&b, "  命中 result=%d offset=%d：%s\n", matchSlot, matchOffset, matchSnippet)
-			} else {
-				fmt.Fprintf(&b, "  命中正文 offset=%d：%s\n", matchOffset, matchSnippet)
+			for _, h := range hits {
+				switch h.kind {
+				case "result":
+					fmt.Fprintf(&b, "  命中 result=%d offset=%d：%s\n", h.slot, h.offset, h.snippet)
+				case "args":
+					fmt.Fprintf(&b, "  命中调用参数 result=%d（%s）：%s\n", h.slot, h.tool, h.snippet)
+				default:
+					fmt.Fprintf(&b, "  命中正文 offset=%d：%s\n", h.offset, h.snippet)
+				}
+			}
+			if omittedHits > 0 {
+				fmt.Fprintf(&b, "  …同组另有 %d 处命中\n", omittedHits)
 			}
 		}
 		count++
@@ -180,19 +193,107 @@ func (m *Manager) inspect(a inspectArgs) (string, error) {
 	return b.String(), nil
 }
 
-// findMatch 优先在工具结果中定位精确的 result 序号与字符 offset，未命中时再检索整组转写。
-func findMatch(msgs []*llm.Message, query string) (slot int, offset int, snippet string, ok bool) {
+type inspectHit struct {
+	kind    string // "result"、"args"、"body"
+	slot    int    // 1-based 工具序号（仅 result/args 有效）
+	tool    string
+	offset  int
+	snippet string
+}
+
+const maxInspectHitsPerRecord = 4
+
+// findMatches 分别检索组内每个工具结果与解码后的调用参数（支持单组多处命中），均未命中时再回退到整组转写。
+func findMatches(msgs []*llm.Message, query string) (hits []inspectHit, omitted int) {
 	lowerQ := strings.ToLower(query)
+	appendHit := func(h inspectHit) {
+		if len(hits) < maxInspectHitsPerRecord {
+			hits = append(hits, h)
+		} else {
+			omitted++
+		}
+	}
 	for i := 1; i < len(msgs); i++ {
 		if off, snip, hit := matchSnippet(msgs[i].Content, lowerQ); hit {
-			return i, off, snip, true
+			appendHit(inspectHit{kind: "result", slot: i, offset: off, snippet: snip})
 		}
+	}
+	if len(msgs) > 0 && msgs[0] != nil {
+		for idx, tc := range msgs[0].ToolCalls {
+			readable := formatToolArgsForSearch(tc.Function.Arguments)
+			if off, snip, hit := matchSnippet(readable, lowerQ); hit {
+				appendHit(inspectHit{kind: "args", slot: idx + 1, tool: tc.Function.Name, offset: off, snippet: snip})
+				continue
+			}
+			if off, snip, hit := matchSnippet(tc.Function.Arguments, lowerQ); hit {
+				appendHit(inspectHit{kind: "args", slot: idx + 1, tool: tc.Function.Name, offset: off, snippet: snip})
+				continue
+			}
+			if strings.Contains(strings.ToLower(tc.Function.Name), lowerQ) {
+				snip := tc.Function.Name
+				if readable != "" {
+					snip += "(" + short(readable, 120) + ")"
+				}
+				appendHit(inspectHit{kind: "args", slot: idx + 1, tool: tc.Function.Name, offset: 0, snippet: snip})
+			}
+		}
+	}
+	if len(hits) > 0 {
+		return hits, omitted
 	}
 	transcript := FormatTranscript(msgs)
 	if off, snip, hit := matchSnippet(transcript, lowerQ); hit {
-		return 0, off, snip, true
+		return []inspectHit{{kind: "body", offset: off, snippet: snip}}, 0
 	}
-	return 0, 0, "", false
+	return nil, 0
+}
+
+// formatToolArgsForSearch 将 JSON 序列化的工具参数解码为易读文本，消除字符串字段中的反斜杠转义，
+// 便于 context_inspect 搜索真实命令参数，并在 context_read 头部展示简洁入参摘要。
+func formatToolArgsForSearch(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
+		if len(obj) == 0 {
+			return ""
+		}
+		keys := make([]string, 0, len(obj))
+		for k := range obj {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			switch v := obj[k].(type) {
+			case string:
+				parts = append(parts, k+"="+v)
+			default:
+				enc, err := json.Marshal(v)
+				if err != nil {
+					parts = append(parts, fmt.Sprintf("%s=%v", k, v))
+				} else {
+					parts = append(parts, k+"="+string(enc))
+				}
+			}
+		}
+		return strings.Join(parts, ", ")
+	}
+	var str string
+	if err := json.Unmarshal([]byte(trimmed), &str); err == nil {
+		return str
+	}
+	return trimmed
+}
+
+func formatToolCallSummary(slot int, tc llm.ToolCall, maxArgRunes int) string {
+	readable := strings.Join(strings.Fields(formatToolArgsForSearch(tc.Function.Arguments)), " ")
+	if readable == "" {
+		return fmt.Sprintf("[调用 result=%d：%s]", slot, tc.Function.Name)
+	}
+	return fmt.Sprintf("[调用 result=%d：%s(%s)]", slot, tc.Function.Name, short(readable, maxArgRunes))
 }
 
 func matchSnippet(text, lowerQuery string) (offset int, snippet string, ok bool) {
@@ -203,7 +304,7 @@ func matchSnippet(text, lowerQuery string) (offset int, snippet string, ok bool)
 	}
 	offset = utf8.RuneCountInString(lowerText[:byteIdx])
 	qRunes := utf8.RuneCountInString(lowerQuery)
-	const beforeCtx, afterCtx = 30, 50
+	const beforeCtx, afterCtx = 40, 100
 	start := offset - beforeCtx
 	if start < 0 {
 		start = 0
@@ -275,6 +376,13 @@ func (m *Manager) read(a readArgs) (string, error) {
 			return "", fmt.Errorf("%s", msg)
 		}
 		return "", fmt.Errorf("r%d 转写共 %d 字符，offset=%d 超出范围", a.Ref, total, a.Offset)
+	}
+	if a.Result != nil {
+		slot := *a.Result
+		if len(msgs) > 0 && msgs[0] != nil && slot-1 < len(msgs[0].ToolCalls) {
+			callLine := formatToolCallSummary(slot, msgs[0].ToolCalls[slot-1], 500)
+			return fmt.Sprintf("%s 字符 [%d,%d)/%d\n%s\n%s", m.label(int(a.Ref)), a.Offset, a.Offset+n, utf8.RuneCountInString(raw), callLine, page), nil
+		}
 	}
 	return fmt.Sprintf("%s 字符 [%d,%d)/%d\n%s", m.label(int(a.Ref)), a.Offset, a.Offset+n, utf8.RuneCountInString(raw), page), nil
 }

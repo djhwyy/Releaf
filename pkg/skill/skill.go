@@ -176,7 +176,7 @@ func (s *Set) PromptSection() string {
 	}
 	var b strings.Builder
 	b.WriteString("## 可用 Skills（按需加载）\n")
-	b.WriteString("以下 skill 尚未注入上下文。当任务与某个 skill 的描述匹配时，先调用 load_skill 读取完整说明，再按其中的步骤执行；需要补充资料时，可调用 load_skill 并传入 resource（技能目录内的相对路径，例如 references/guide.md）。\n")
+	b.WriteString("以下 skill 尚未注入上下文。当任务与某个 skill 的描述匹配时，先调用 load_skill 读取完整说明，再按其中的步骤执行；需要补充资料时，可调用 load_skill 并传入 resource（技能目录内的相对路径，例如 references/guide.md）。已加载的 load_skill 内容默认不会被自动压缩或 base=\"fresh\" 清除，只有显式 context_edit(exclude) 才会卸载。\n")
 	for _, name := range s.order {
 		sk := s.skills[name]
 		fmt.Fprintf(&b, "- %s: %s\n", sk.Name, oneLine(sk.Description))

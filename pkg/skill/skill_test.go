@@ -81,6 +81,9 @@ description: >
 			t.Fatalf("PromptSection 缺少 %q:\n%s", want, section)
 		}
 	}
+	if !strings.Contains(section, "默认不会被自动压缩") || !strings.Contains(section, "exclude") {
+		t.Fatalf("PromptSection 应说明 load_skill 默认不压缩且仅显式 exclude 卸载:\n%s", section)
+	}
 
 	// 目录不存在时返回空集合且不报错
 	empty, err := Discover(filepath.Join(root, "does-not-exist"))
@@ -193,6 +196,13 @@ func TestSkillTools(t *testing.T) {
 	}
 	if !names["list_skills"] || !names["load_skill"] {
 		t.Fatalf("缺少 skill 工具: %v", names)
+	}
+	for _, spec := range reg.Specs() {
+		if spec.Name == "load_skill" {
+			if !strings.Contains(spec.Description, "默认不会被自动压缩") || !strings.Contains(spec.Description, "exclude") {
+				t.Fatalf("load_skill 工具说明应明确默认不压缩且仅显式 exclude 卸载: %s", spec.Description)
+			}
+		}
 	}
 
 	exec := func(name string, args any) tool.Result {
