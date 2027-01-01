@@ -12,10 +12,16 @@ import (
 
 // 按 Unicode 字符数控制单条回执内联上限，避免中文因 UTF-8 3 字节/字被过早折叠；
 // load_skill 返回的是模型显式请求的规范说明，给予 64k 宽松上限；
-// delegate_task 返回的是子 Agent 提炼后的汇报，在闭合时按自动压缩阈值 90% 水位优先完整透出，仅压缩超出部分。
+// context_read/parent_read/review_read 自身已受 16k 分页上限约束，首次展示免于二次截断；
+// delegate_task 及承载子 Agent 汇报的 job_result 在闭合时按自动压缩阈值 90% 水位优先完整透出，仅压缩超出部分。
 const (
 	loadSkillToolName            = "load_skill"
 	delegateTaskToolName         = "delegate_task"
+	jobResultToolName            = "job_result"
+	subagentResultPrefix         = "[子 Agent 结果]"
+	contextReadToolName          = "context_read"
+	parentReadToolName           = "parent_read"
+	reviewReadToolName           = "review_read"
 	inlineResultRunes            = 24000
 	skillInlineResultRunes       = 64000
 	batchFreshResultRunes        = 36000
@@ -28,6 +34,20 @@ const (
 	microCompactMinRunes         = 2000
 	previewEdgeRunes             = 256
 )
+
+func isContextReadTool(name string) bool {
+	return name == contextReadToolName || name == parentReadToolName || name == reviewReadToolName
+}
+
+func isDelegateReportMessage(msg *llm.Message) bool {
+	if msg == nil || msg.Role != llm.RoleTool {
+		return false
+	}
+	if msg.Name == delegateTaskToolName {
+		return true
+	}
+	return msg.Name == jobResultToolName && strings.HasPrefix(msg.Content, subagentResultPrefix)
+}
 
 func inlineLimitForTool(name string) int {
 	if name == loadSkillToolName {
@@ -58,8 +78,16 @@ func exceedsRunes(s string, limit int) bool {
 
 // 原文始终保存在 record.Messages，包括从旧快照恢复的记录。仅构造请求时投影。
 func visibleMessage(ref, slot int, msg *llm.Message, folded bool, freshBudget int) *llm.Message {
+	return visibleMessageWithReasoning(ref, slot, msg, folded, freshBudget, false)
+}
+
+func visibleMessageWithReasoning(ref, slot int, msg *llm.Message, folded bool, freshBudget int, keepReasoning bool) *llm.Message {
 	out := *msg
 	changed := false
+	if !keepReasoning && len(out.ReasoningItems) > 0 {
+		out.ReasoningItems = nil
+		changed = true
+	}
 	switch msg.Role {
 	case llm.RoleUser:
 		if folded && exceedsRunes(msg.Content, inlineResultRunes) {
@@ -106,13 +134,23 @@ func visibleMessage(ref, slot int, msg *llm.Message, folded bool, freshBudget in
 					if outline != "" {
 						middleNote += "\n" + outline
 					}
-					out.Content = fmt.Sprintf(
-						"[大工具结果已归档：共 %d 字（%d 字节）；首次展示保留首部 %d 字与尾部 %d 字，省略中间 %d 字]\n%s\n%s\n%s\n[按需读取省略原文：context_read({\"ref\":\"r%d\",\"result\":%d,\"offset\":%d,\"limit\":%d})（可同轮并行读多段）；需用 python3/jq 完整分析时可 context_export({\"ref\":\"r%d\",\"result\":%d,\"path\":\"_work/out.txt\"}) 落盘到工作目录]",
-						totalRunes, len(msg.Content), headCount, tailCount, omittedRunes,
-						head, middleNote, tail,
-						ref, slot, headCount, suggestedLimit,
-						ref, slot,
-					)
+					if isDelegateReportMessage(msg) {
+						out.Content = fmt.Sprintf(
+							"[子 Agent 汇报因上下文空间不足已压缩：共 %d 字（%d 字节）；首次展示保留首部 %d 字与尾部 %d 字，省略中间 %d 字]\n%s\n%s\n%s\n[当前上下文空间紧张，建议先按需用 context_edit 整理已消化记录（避免回读后立刻触发自动压缩被再次折叠），再调用 context_read({\"ref\":\"r%d\",\"result\":%d,\"offset\":%d,\"limit\":%d}) 回读省略原文；或先 context_export({\"ref\":\"r%d\",\"result\":%d,\"path\":\"_tmp/out.txt\"}) 落盘分析]",
+							totalRunes, len(msg.Content), headCount, tailCount, omittedRunes,
+							head, middleNote, tail,
+							ref, slot, headCount, suggestedLimit,
+							ref, slot,
+						)
+					} else {
+						out.Content = fmt.Sprintf(
+							"[大工具结果已归档：共 %d 字（%d 字节）；首次展示保留首部 %d 字与尾部 %d 字，省略中间 %d 字]\n%s\n%s\n%s\n[按需读取省略原文：context_read({\"ref\":\"r%d\",\"result\":%d,\"offset\":%d,\"limit\":%d})（可同轮并行读多段）；需用 python3/jq 完整分析时可 context_export({\"ref\":\"r%d\",\"result\":%d,\"path\":\"_work/out.txt\"}) 落盘到工作目录]",
+							totalRunes, len(msg.Content), headCount, tailCount, omittedRunes,
+							head, middleNote, tail,
+							ref, slot, headCount, suggestedLimit,
+							ref, slot,
+						)
+					}
 					changed = true
 				}
 			}

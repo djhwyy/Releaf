@@ -106,8 +106,9 @@ func (m *Manager) AppendToolResultWithImages(id, name, content string, images []
 
 // freezeFreshBudgets 在工具组闭合瞬间按当前可用预算冻结首次展示上限，后续轮次保持字节级稳定不破坏 KV Cache：
 // - load_skill 独立豁免，且默认不被自动压缩折叠或清理；
+// - context_read / parent_read / review_read 自身已受 16k 分页上限约束，首次展示豁免二次截断（进入历史后仍正常微压缩）；
 // - 普通工具共享 24k/36k 批配额与注水分配；
-// - delegate_task 独立走 90% 自动压缩阈值通道：按体积从小到大贪心完整透出，仅压缩超出 90% 的剩余汇报。
+// - delegate_task 及承载子 Agent 汇报的 job_result 独立走 90% 自动压缩阈值通道：按体积从小到大贪心完整透出，仅压缩超出 90% 的剩余汇报。
 func (m *Manager) freezeFreshBudgets(ref int) {
 	rec := &m.records[ref-1]
 	resultCount := len(rec.Messages) - 1
@@ -123,10 +124,10 @@ func (m *Manager) freezeFreshBudgets(ref int) {
 			continue
 		}
 		runeCounts[idx] = utf8.RuneCountInString(msg.Content)
-		if msg.Name == loadSkillToolName {
+		if msg.Name == loadSkillToolName || isContextReadTool(msg.Name) {
 			continue
 		}
-		if msg.Name == delegateTaskToolName {
+		if isDelegateReportMessage(msg) {
 			delegateSlots = append(delegateSlots, idx)
 			continue
 		}
@@ -267,7 +268,7 @@ func (m *Manager) allocateDelegateFreshBudgets(ref int, rec *record, delegateSlo
 		if msg == nil || msg.Role != llm.RoleTool {
 			continue
 		}
-		if msg.Name == delegateTaskToolName {
+		if isDelegateReportMessage(msg) {
 			baseRawTokens += 4
 			slotRawTokens[idx] = EstimateTextTokens(msg.Content)
 			for _, img := range msg.Images {
@@ -372,6 +373,18 @@ func (m *Manager) FinishPending() {
 	}
 }
 
+// lastActiveUserRef 返回当前工作视图中最后一条用户原话的记录号（无用户消息时返回 0）。
+// 只有位于该记录之后且未被微压缩折叠的助手记录才允许向 Responses API 回传 ReasoningItems。
+func (m *Manager) lastActiveUserRef() int {
+	for i := len(m.active.Refs) - 1; i >= 0; i-- {
+		id := m.active.Refs[i]
+		if m.records[id-1].Messages[0].Role == llm.RoleUser {
+			return id
+		}
+	}
+	return 0
+}
+
 func (m *Manager) messages(ids []int) []*llm.Message {
 	return m.projectMessages(ids, true)
 }
@@ -380,15 +393,17 @@ func (m *Manager) messages(ids []int) []*llm.Message {
 // 让二级摘要模型能看到被临时折叠的完整 <=32KB 工具回执。
 func (m *Manager) projectMessages(ids []int, applyFold bool) []*llm.Message {
 	var out []*llm.Message
+	lastUser := m.lastActiveUserRef()
 	for _, id := range ids {
 		folded := applyFold && slices.Contains(m.active.Folded, id)
+		keepReasoning := applyFold && !folded && id > lastUser
 		rec := m.records[id-1]
 		var editReceipt string
 		if len(rec.Messages) == 2 && rec.Messages[1] != nil && rec.Messages[1].Role == llm.RoleTool && rec.Messages[1].Name == "context_edit" {
 			editReceipt = rec.Messages[1].Content
 		}
 		for slot, msg := range rec.Messages {
-			projected := visibleMessage(id, slot, msg, folded, rec.freshBudgetFor(slot))
+			projected := visibleMessageWithReasoning(id, slot, msg, folded, rec.freshBudgetFor(slot), keepReasoning && slot == 0)
 			if slot == 0 && editReceipt != "" {
 				projected = compactContextEditSummary(projected, editReceipt)
 			}
@@ -740,6 +755,7 @@ type CompactOutcome struct {
 // 原文不受影响，可通过 context_read 读取或通过 restore / include 还原。
 func (m *Manager) MicroCompact(keep int, allowFoldUser bool) (Mutation, bool) {
 	cut := m.compactCut(keep)
+	lastUser := m.lastActiveUserRef()
 	var toFold []int
 	for _, id := range m.active.Refs[:cut] {
 		r := m.records[id-1]
@@ -762,7 +778,9 @@ func (m *Manager) MicroCompact(keep int, allowFoldUser bool) (Mutation, bool) {
 		var foldedMsgs []*llm.Message
 		canFold := false
 		for slot, msg := range r.Messages {
-			if len(msg.Images) > 0 || (msg.Role == llm.RoleTool && msg.Name != loadSkillToolName && exceedsRunes(msg.Content, microCompactMinRunes)) {
+			if len(msg.Images) > 0 ||
+				(slot == 0 && id > lastUser && msg.Role == llm.RoleAssistant && len(msg.ReasoningItems) > 0) ||
+				(msg.Role == llm.RoleTool && msg.Name != loadSkillToolName && exceedsRunes(msg.Content, microCompactMinRunes)) {
 				canFold = true
 			}
 			foldedMsgs = append(foldedMsgs, visibleMessage(id, slot, msg, true, r.freshBudgetFor(slot)))

@@ -37,4 +37,18 @@ func TestDefaultSystemPromptSections(t *testing.T) {
 			t.Fatalf("系统提示词缺少 %q", section)
 		}
 	}
+	for _, want := range []string{
+		"## 已验证结论",
+		"## 关键产物与路径",
+		"## 子 Agent 状态",
+		"## 失败记录与约束边界",
+		"## 待办与下一步",
+		"无内容的栏目直接省略",
+		"agent_id",
+		"load_skill",
+	} {
+		if !strings.Contains(SummarizeSystemPrompt, want) {
+			t.Fatalf("SummarizeSystemPrompt 缺少 %q", want)
+		}
+	}
 }

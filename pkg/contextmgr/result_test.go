@@ -405,6 +405,9 @@ func TestDelegateTaskBatchBudgetAndSmallOverflowNoMicroTruncation(t *testing.T) 
 	if !strings.Contains(overMsgs[2].Content, "首次展示保留首部") || !strings.Contains(overMsgs[2].Content, "巨无霸首") || !strings.Contains(overMsgs[2].Content, "巨无霸尾") {
 		t.Fatalf("超限的巨无霸报告应被压缩为首尾预览而非全量或压成 256 字: %s", overMsgs[2].Content[:min(220, len(overMsgs[2].Content))])
 	}
+	if !strings.Contains(overMsgs[2].Content, "子 Agent 汇报因上下文空间不足已压缩") || !strings.Contains(overMsgs[2].Content, "建议先按需用 context_edit 整理已消化记录") {
+		t.Fatalf("超限子 Agent 汇报应明确提示因空间不足已压缩并建议先整理上下文再回读: %s", overMsgs[2].Content)
+	}
 	// 剩余约 16k tokens 折合 ~12k 中文字符，应显著大于 4000 字保底
 	if len([]rune(overMsgs[2].Content)) < 8000 || len([]rune(overMsgs[2].Content)) > 18000 {
 		t.Fatalf("超限巨无霸应分得距 90%% 的剩余配额，实际 runes=%d", len([]rune(overMsgs[2].Content)))
@@ -477,5 +480,51 @@ func TestDelegateTaskBatchBudgetAndSmallOverflowNoMicroTruncation(t *testing.T) 
 	}
 	if mSmall.Messages()[4].Content != nearTight {
 		t.Fatalf("紧预算下仅多出 1600 字的 bash 输出不应被碎截断: %s", mSmall.Messages()[4].Content[:min(200, len(mSmall.Messages()[4].Content))])
+	}
+}
+
+func TestContextReadAndBackgroundJobResultFreshBudget(t *testing.T) {
+	// 1. 紧预算下 context_read 显式回读的 15k 片段绝不能被 freezeFreshBudgets 二次截断（杜绝套娃 context_read）
+	m := New()
+	m.SetBudget(20000, 18000) // 故意设极紧预算，普通工具会被压到 4000 字
+	m.AppendUser("核对归档片段")
+	readOut := "r10 · 工具组(1)：bash 字符 [0,15000)/30000\n" + strings.Repeat("正", 15000)
+	m.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+		{ID: "cr1", Function: llm.FunctionCall{Name: "context_read"}},
+	}})
+	if err := m.AppendToolResult("cr1", "context_read", readOut); err != nil {
+		t.Fatal(err)
+	}
+	if m.Messages()[2].Content != readOut {
+		t.Fatalf("紧预算下 context_read 首次展示不应被二次截断: got len=%d", len(m.Messages()[2].Content))
+	}
+	// 进入历史后，MicroCompact 仍应正常折叠旧 context_read 结果避免永久占空间
+	m.AppendUser("继续下一步")
+	if _, ok := m.MicroCompact(1, true); !ok {
+		t.Fatal("旧 context_read 结果进入历史后仍应可被 MicroCompact 折叠")
+	}
+	if !strings.Contains(m.Messages()[2].Content, "旧工具结果已折叠") {
+		t.Fatalf("MicroCompact 后旧 context_read 应被折叠: %s", m.Messages()[2].Content[:min(200, len(m.Messages()[2].Content))])
+	}
+
+	// 2. job_result 承载后台子 Agent 汇报（[子 Agent 结果]）应走 90% delegate_task 通道完整透出；
+	// 普通后台 job_result（非子 Agent 汇报）仍走普通预算上限。
+	m2 := New()
+	m2.SetBudget(150000, 40000) // 90% = 135k；40k overhead + plainJob 投影(~31k) + subReport(~39k) ≈ 110k <= 135k
+	m2.AppendUser("回收后台任务")
+	subReport := "[子 Agent 结果]\nagent_id: explorer-1\n类型: explorer\n继承上下文: false\n" + strings.Repeat("报", 30000)
+	plainJob := "普通后台日志：" + strings.Repeat("日", 30000)
+	m2.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{
+		{ID: "j1", Function: llm.FunctionCall{Name: "job_result"}},
+		{ID: "j2", Function: llm.FunctionCall{Name: "job_result"}},
+	}})
+	_ = m2.AppendToolResult("j1", "job_result", subReport)
+	_ = m2.AppendToolResult("j2", "job_result", plainJob)
+	msgs2 := m2.Messages()
+	if msgs2[2].Content != subReport {
+		t.Fatalf("承载 [子 Agent 结果] 的 job_result 在 90%% 阈值内应完整透出: got len=%d", len(msgs2[2].Content))
+	}
+	if !strings.Contains(msgs2[3].Content, "首次展示保留首部") {
+		t.Fatalf("非子 Agent 汇报的普通 job_result 仍应受普通预算限制")
 	}
 }

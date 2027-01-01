@@ -26,15 +26,30 @@ type ImagePart struct {
 	Height   int    `json:"height,omitempty"`
 }
 
+// ReasoningPart 表示 Responses API reasoning item 中的单段思考正文或摘要文本。
+type ReasoningPart struct {
+	Type string `json:"type,omitempty"`
+	Text string `json:"text"`
+}
+
+// ReasoningItem 保存 Responses API 返回的完整 reasoning 项，用于在同用户轮次的多步工具调用间保真回传。
+type ReasoningItem struct {
+	ID               string          `json:"id,omitempty"`
+	Summary          []ReasoningPart `json:"summary,omitempty"`
+	Content          []ReasoningPart `json:"content,omitempty"`
+	EncryptedContent string          `json:"encrypted_content,omitempty"`
+}
+
 // Message 是 Releaf 内部统一的对话消息结构，字段语义与 OpenAI Chat Completions 对齐。
 type Message struct {
-	Role             Role        `json:"role"`
-	Content          string      `json:"content,omitempty"`
-	Images           []ImagePart `json:"images,omitempty"`
-	ReasoningContent string      `json:"reasoning_content,omitempty"`
-	ToolCalls        []ToolCall  `json:"tool_calls,omitempty"`
-	ToolCallID       string      `json:"tool_call_id,omitempty"`
-	Name             string      `json:"name,omitempty"`
+	Role             Role            `json:"role"`
+	Content          string          `json:"content,omitempty"`
+	Images           []ImagePart     `json:"images,omitempty"`
+	ReasoningContent string          `json:"reasoning_content,omitempty"`
+	ReasoningItems   []ReasoningItem `json:"-"`
+	ToolCalls        []ToolCall      `json:"tool_calls,omitempty"`
+	ToolCallID       string          `json:"tool_call_id,omitempty"`
+	Name             string          `json:"name,omitempty"`
 }
 
 // ToolCall 表示模型发起的一次工具调用。
@@ -97,6 +112,9 @@ func (m *Message) Clone() *Message {
 	if len(m.Images) > 0 {
 		cp.Images = slices.Clone(m.Images)
 	}
+	if len(m.ReasoningItems) > 0 {
+		cp.ReasoningItems = CloneReasoningItems(m.ReasoningItems)
+	}
 	if len(m.ToolCalls) > 0 {
 		cp.ToolCalls = make([]ToolCall, len(m.ToolCalls))
 		copy(cp.ToolCalls, m.ToolCalls)
@@ -104,6 +122,26 @@ func (m *Message) Clone() *Message {
 	return &cp
 }
 
+// CloneReasoningItems 深拷贝一组 Responses reasoning 项。
+func CloneReasoningItems(items []ReasoningItem) []ReasoningItem {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]ReasoningItem, len(items))
+	for i, item := range items {
+		out[i] = ReasoningItem{
+			ID:               item.ID,
+			EncryptedContent: item.EncryptedContent,
+		}
+		if len(item.Summary) > 0 {
+			out[i].Summary = slices.Clone(item.Summary)
+		}
+		if len(item.Content) > 0 {
+			out[i].Content = slices.Clone(item.Content)
+		}
+	}
+	return out
+}
 // CloneMessages 深拷贝一组消息。
 func CloneMessages(msgs []*Message) []*Message {
 	if len(msgs) == 0 {

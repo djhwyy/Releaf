@@ -849,3 +849,226 @@ func TestInspectDecodesJSONArgsMultiSlotAndReadShowsCallSummary(t *testing.T) {
 		}
 	}
 }
+
+func TestReasoningItemsTurnBoundaryMicroCompactTokensAndSnapshot(t *testing.T) {
+	m := New()
+	m.AppendUser("第一轮：核查 40 条审计结论")
+
+	makeReason := func(tag string) []llm.ReasoningItem {
+		return []llm.ReasoningItem{{
+			ID:               "rs_" + tag,
+			EncryptedContent: "enc_" + tag,
+			Content:          []llm.ReasoningPart{{Type: "reasoning_text", Text: tag + ":" + strings.Repeat("详细推理步骤。", 80)}},
+		}}
+	}
+
+	// r2 & r3: 同一用户轮次内的两次工具调用（均带 ReasoningItems）
+	m.Append(&llm.Message{
+		Role:             llm.RoleAssistant,
+		ReasoningContent: "展示用旧思考",
+		ReasoningItems:   makeReason("STEP1"),
+		ToolCalls:        []llm.ToolCall{{ID: "c1", Function: llm.FunctionCall{Name: "bash"}}},
+	})
+	_ = m.AppendToolResult("c1", "bash", "ok1")
+
+	m.Append(&llm.Message{
+		Role:           llm.RoleAssistant,
+		ReasoningItems: makeReason("STEP2"),
+		ToolCalls:      []llm.ToolCall{{ID: "c2", Function: llm.FunctionCall{Name: "bash"}}},
+	})
+	_ = m.AppendToolResult("c2", "bash", "ok2")
+
+	// 1. 同用户轮次内：r2 与 r3 均保留 ReasoningItems，且 EstimateTokens 计入其占用
+	msgs := m.Messages()
+	if len(msgs[1].ReasoningItems) != 1 || len(msgs[3].ReasoningItems) != 1 {
+		t.Fatalf("同用户轮次内应保留 ReasoningItems: r2=%d r3=%d", len(msgs[1].ReasoningItems), len(msgs[3].ReasoningItems))
+	}
+	tokensWithReasoning := EstimateTokens(msgs)
+	if tokensWithReasoning < 1000 {
+		t.Fatalf("EstimateTokens 应计入同轮回传的 ReasoningItems: got=%d", tokensWithReasoning)
+	}
+
+	// 2. MicroCompact(keep=2) 折叠较早记录 r2（即使工具输出仅 3 字节，也应折叠释放其 ReasoningItems），同时保留最近 r3
+	mut, ok := m.MicroCompact(2, true)
+	if !ok || mut.TokensAfter >= mut.TokensBefore {
+		t.Fatalf("MicroCompact 应能折叠较早记录的 ReasoningItems 并释放 token: ok=%v mut=%+v", ok, mut)
+	}
+	afterMicro := m.Messages()
+	if len(afterMicro[1].ReasoningItems) != 0 {
+		t.Fatalf("已折叠记录 r2 的 ReasoningItems 应被剥离: %+v", afterMicro[1].ReasoningItems)
+	}
+	if len(afterMicro[3].ReasoningItems) != 1 || afterMicro[3].ReasoningItems[0].EncryptedContent != "enc_STEP2" {
+		t.Fatalf("保留窗口内 r3 的 ReasoningItems 应保持完整: %+v", afterMicro[3].ReasoningItems)
+	}
+
+	// 3. Snapshot 仅持久化活跃且未折叠的同轮 ReasoningItems（r3 保留、已折叠的 r2 与 ReasoningContent 不落盘）
+	snap, err := m.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapStr := string(snap)
+	if !strings.Contains(snapStr, "enc_STEP2") {
+		t.Fatal("Snapshot 应保留当前活跃用户轮未折叠记录 r3 的 ReasoningItems")
+	}
+	if strings.Contains(snapStr, "enc_STEP1") || strings.Contains(snapStr, "展示用旧思考") {
+		t.Fatal("Snapshot 不应持久化已折叠记录 r2 的 ReasoningItems 或 ReasoningContent")
+	}
+	restored := New()
+	if err := restored.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	if rMsgs := restored.Messages(); len(rMsgs[3].ReasoningItems) != 1 || rMsgs[3].ReasoningItems[0].EncryptedContent != "enc_STEP2" {
+		t.Fatalf("Restore 后应恢复当前活跃轮 r3 的 ReasoningItems: %+v", rMsgs[3].ReasoningItems)
+	}
+
+	// 4. 新用户消息到达（跨用户轮）：旧轮次 r3 的 ReasoningItems 自动剥离，快照亦不再保存它；新轮次 r5 保留
+	restored.AppendUser("第二轮：继续下一步")
+	afterNewUser := restored.Messages()
+	if len(afterNewUser[3].ReasoningItems) != 0 {
+		t.Fatalf("跨新用户轮后旧轮次 r3 的 ReasoningItems 应自动剥离: %+v", afterNewUser[3].ReasoningItems)
+	}
+	if EstimateTokens(afterNewUser) >= EstimateTokens(afterMicro) {
+		t.Fatalf("跨用户轮剥离旧 reasoning 后估算 token 应下降")
+	}
+	snap2, err := restored.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(snap2), "enc_STEP2") {
+		t.Fatal("跨新用户轮后 Snapshot 不应再持久化旧轮次的 ReasoningItems")
+	}
+
+	restored.Append(&llm.Message{
+		Role:           llm.RoleAssistant,
+		ReasoningItems: makeReason("STEP3"),
+		ToolCalls:      []llm.ToolCall{{ID: "c3", Function: llm.FunctionCall{Name: "bash"}}},
+	})
+	_ = restored.AppendToolResult("c3", "bash", "ok3")
+	if finalMsgs := restored.Messages(); len(finalMsgs[len(finalMsgs)-2].ReasoningItems) != 1 || finalMsgs[len(finalMsgs)-2].ReasoningItems[0].EncryptedContent != "enc_STEP3" {
+		t.Fatalf("新用户轮内的 r5 应保留自身 ReasoningItems: %+v", finalMsgs[len(finalMsgs)-2].ReasoningItems)
+	}
+
+	// 5. 子 Agent CloneInherited 后追加子任务 user 消息，继承来的父轮次 ReasoningItems 自动剥离
+	child := restored.CloneInherited()
+	child.AppendUser("子 Agent 独立任务")
+	for _, cm := range child.Messages() {
+		if len(cm.ReasoningItems) > 0 {
+			t.Fatalf("子 Agent 开启独立用户轮后不应回传继承自父会话的旧 ReasoningItems: %+v", cm.ReasoningItems)
+		}
+	}
+}
+
+func TestInspectToolFilterAndRefHint(t *testing.T) {
+	m := New()
+	m.AppendUser("排查并派发子任务")
+	// r2: 混合工具组 [bash, delegate_task]
+	m.Append(&llm.Message{
+		Role: llm.RoleAssistant,
+		ToolCalls: []llm.ToolCall{
+			{ID: "c1", Type: "function", Function: llm.FunctionCall{Name: "bash", Arguments: `{"command":"echo shared_token"}`}},
+			{ID: "c2", Type: "function", Function: llm.FunctionCall{Name: "delegate_task", Arguments: `{"type":"reviewer","task":"核查规则"}`}},
+		},
+	})
+	if err := m.AppendToolResult("c1", "bash", "shared_token in bash"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.AppendToolResult("c2", "delegate_task", "agent_id: reviewer-1\n结果：全部通过"); err != nil {
+		t.Fatal(err)
+	}
+	// r3: 纯 write_file
+	m.Append(&llm.Message{
+		Role: llm.RoleAssistant,
+		ToolCalls: []llm.ToolCall{
+			{ID: "c3", Type: "function", Function: llm.FunctionCall{Name: "write_file", Arguments: `{"path":"notes.md"}`}},
+		},
+	})
+	if err := m.AppendToolResult("c3", "write_file", "已写入 notes.md"); err != nil {
+		t.Fatal(err)
+	}
+	// 把 r2 移出视图，确保 archived 记录也能被 tool 筛出
+	if _, err := m.Edit(Edit{Exclude: []int{2}}); err != nil {
+		t.Fatalf("exclude r2 失败: %v", err)
+	}
+
+	reg := tool.NewRegistry()
+	for _, tl := range Tools(m) {
+		if err := reg.Register(tl); err != nil {
+			t.Fatalf("register %s: %v", tl.Spec().Name, err)
+		}
+	}
+	for _, tl := range m.RecoveryTools() {
+		if err := reg.Register(tl); err != nil {
+			t.Fatalf("register %s: %v", tl.Spec().Name, err)
+		}
+	}
+
+	// 1. 单独按 tool 筛选（忽略大小写），应只返回 r2 且仅展示 delegate_task 的 result=2 槽位及回执摘要
+	res := reg.Execute(context.Background(), "context_inspect", []byte(`{"tool":"DELEGATE_TASK"}`))
+	if res.IsError {
+		t.Fatalf("context_inspect(tool) 失败: %+v", res)
+	}
+	for _, want := range []string{"r2", "已移出", "result=2（delegate_task）", "reviewer-1"} {
+		if !strings.Contains(res.Content, want) {
+			t.Fatalf("context_inspect(tool) 缺少 %q:\n%s", want, res.Content)
+		}
+	}
+	if strings.Contains(res.Content, "r3") || strings.Contains(res.Content, "result=1（bash）") {
+		t.Fatalf("context_inspect(tool) 不应包含其他记录或同组其他工具槽位:\n%s", res.Content)
+	}
+
+	// 2. tool + query 组合：query 仅匹配目标 tool 槽位，不应被同组 bash 槽位的 shared_token 误命中
+	noHit := reg.Execute(context.Background(), "context_inspect", []byte(`{"tool":"delegate_task","query":"shared_token"}`))
+	if noHit.IsError || strings.Contains(noHit.Content, "r2") {
+		t.Fatalf("tool+query 不应被同组其他工具结果误命中:\n%s", noHit.Content)
+	}
+	hit := reg.Execute(context.Background(), "context_inspect", []byte(`{"tool":"delegate_task","query":"reviewer-1"}`))
+	if hit.IsError || !strings.Contains(hit.Content, "r2") || !strings.Contains(hit.Content, "result=2") {
+		t.Fatalf("tool+query 应精确命中 delegate_task 槽位:\n%s", hit.Content)
+	}
+
+	// 3. parent_inspect 同样支持 tool 筛选，且误传 ref 时给出改用 parent_read 的提示
+	pRes := reg.Execute(context.Background(), "parent_inspect", []byte(`{"tool":"write_file","status":"visible"}`))
+	if pRes.IsError || !strings.Contains(pRes.Content, "r3") || !strings.Contains(pRes.Content, "notes.md") {
+		t.Fatalf("parent_inspect(tool+status) 异常:\n%s", pRes.Content)
+	}
+	badRef := reg.Execute(context.Background(), "parent_inspect", []byte(`{"ref":"r2"}`))
+	if !badRef.IsError || !strings.Contains(badRef.Content, "parent_read") {
+		t.Fatalf("parent_inspect 误传 ref 应提示改用 parent_read: %+v", badRef)
+	}
+	badRefAfterOther := reg.Execute(context.Background(), "parent_inspect", []byte(`{"unknown_first":1,"ref":"r2"}`))
+	if !badRefAfterOther.IsError || !strings.Contains(badRefAfterOther.Content, "parent_read") {
+		t.Fatalf("即使 ref 非首个未知字段也应提示改用 parent_read: %+v", badRefAfterOther)
+	}
+
+	// 4. 长 MCP 工具名简写未精确命中时，应提示历史中相近工具名；且单批 6 并发可一次全部展示
+	calls := make([]llm.ToolCall, 0, 6)
+	for i := 1; i <= 6; i++ {
+		calls = append(calls, llm.ToolCall{
+			ID:   fmt.Sprintf("m%d", i),
+			Type: "function",
+			Function: llm.FunctionCall{
+				Name:      "mcp__ai_efficiency_afs__ai_efficiency_afs_command",
+				Arguments: fmt.Sprintf(`{"command":"afs ls /doc/%d"}`, i),
+			},
+		})
+	}
+	m.Append(&llm.Message{Role: llm.RoleAssistant, ToolCalls: calls})
+	for i := 1; i <= 6; i++ {
+		if err := m.AppendToolResult(fmt.Sprintf("m%d", i), "mcp__ai_efficiency_afs__ai_efficiency_afs_command", fmt.Sprintf("ok-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	missHint := reg.Execute(context.Background(), "context_inspect", []byte(`{"tool":"afs"}`))
+	if missHint.IsError || !strings.Contains(missHint.Content, "mcp__ai_efficiency_afs__ai_efficiency_afs_command") {
+		t.Fatalf("工具名简写未精确命中时应给出相近工具名提示:\n%s", missHint.Content)
+	}
+	allSix := reg.Execute(context.Background(), "context_inspect", []byte(`{"tool":"mcp__ai_efficiency_afs__ai_efficiency_afs_command"}`))
+	if allSix.IsError {
+		t.Fatalf("按完整 MCP 工具名筛选失败: %+v", allSix)
+	}
+	for _, want := range []string{"result=1（", "result=5（", "result=6（", "ok-6"} {
+		if !strings.Contains(allSix.Content, want) {
+			t.Fatalf("单批 6 并发调用应一次完整展示 %q:\n%s", want, allSix.Content)
+		}
+	}
+}

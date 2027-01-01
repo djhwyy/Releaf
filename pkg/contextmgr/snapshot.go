@@ -19,14 +19,15 @@ const (
 )
 
 type storedMessage struct {
-	Role         llm.Role        `json:"role"`
-	Content      string          `json:"content,omitempty"`
-	ContentBlob  string          `json:"content_blob,omitempty"`
-	ContentBytes int             `json:"content_bytes,omitempty"`
-	Images       []llm.ImagePart `json:"images,omitempty"`
-	Name         string          `json:"name,omitempty"`
-	ToolCalls    []llm.ToolCall  `json:"tool_calls,omitempty"`
-	ToolCallID   string          `json:"tool_call_id,omitempty"`
+	Role           llm.Role            `json:"role"`
+	Content        string              `json:"content,omitempty"`
+	ContentBlob    string              `json:"content_blob,omitempty"`
+	ContentBytes   int                 `json:"content_bytes,omitempty"`
+	Images         []llm.ImagePart     `json:"images,omitempty"`
+	ReasoningItems []llm.ReasoningItem `json:"reasoning_items,omitempty"`
+	Name           string              `json:"name,omitempty"`
+	ToolCalls      []llm.ToolCall      `json:"tool_calls,omitempty"`
+	ToolCallID     string              `json:"tool_call_id,omitempty"`
 }
 
 type storedRecord struct {
@@ -47,9 +48,21 @@ func (m *Manager) Snapshot() ([]byte, error) {
 		return nil, fmt.Errorf("工具轮尚未闭合，暂不能保存会话")
 	}
 	// ReasoningContent 仅用于事件轨迹复盘、不会回传模型接口；剥离以显著减小快照体积与落盘开销。
+	// 仅对当前活跃用户轮次内且未折叠的助手记录持久化 Responses ReasoningItems，确保断点续跑不断链，同时避免旧轮思考膨胀快照。
 	// 当配置了 blobDir 时，超过 256 KiB 的不可变正文外置为按内容寻址的 blob 文件，每轮快照无需重复序列化大正文。
+	lastUser := m.lastActiveUserRef()
+	activeSet := make(map[int]bool, len(m.active.Refs))
+	for _, id := range m.active.Refs {
+		activeSet[id] = true
+	}
+	foldedSet := make(map[int]bool, len(m.active.Folded))
+	for _, id := range m.active.Folded {
+		foldedSet[id] = true
+	}
 	compactRecords := make([]storedRecord, len(m.records))
 	for recIdx := range m.records {
+		recID := recIdx + 1
+		persistReasoning := recID > lastUser && activeSet[recID] && !foldedSet[recID]
 		rec := &m.records[recIdx]
 		msgs := make([]*storedMessage, len(rec.Messages))
 		for slot, msg := range rec.Messages {
@@ -63,6 +76,9 @@ func (m *Manager) Snapshot() ([]byte, error) {
 				Name:       msg.Name,
 				ToolCalls:  msg.ToolCalls,
 				ToolCallID: msg.ToolCallID,
+			}
+			if persistReasoning && slot == 0 && len(msg.ReasoningItems) > 0 {
+				stored.ReasoningItems = llm.CloneReasoningItems(msg.ReasoningItems)
 			}
 			if m.blobDir != "" && len(msg.Content) >= blobOffloadMinBytes {
 				blobName, err := m.ensureBlobStored(rec, slot, msg.Content)
@@ -182,12 +198,13 @@ func (m *Manager) Restore(data []byte) error {
 				blobRefs[slot] = sm.ContentBlob
 			}
 			msgs[slot] = &llm.Message{
-				Role:       sm.Role,
-				Content:    content,
-				Images:     sm.Images,
-				Name:       sm.Name,
-				ToolCalls:  sm.ToolCalls,
-				ToolCallID: sm.ToolCallID,
+				Role:           sm.Role,
+				Content:        content,
+				Images:         sm.Images,
+				ReasoningItems: llm.CloneReasoningItems(sm.ReasoningItems),
+				Name:           sm.Name,
+				ToolCalls:      sm.ToolCalls,
+				ToolCallID:     sm.ToolCallID,
 			}
 		}
 		first := msgs[0]

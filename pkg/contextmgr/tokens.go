@@ -24,7 +24,7 @@ func EstimateTextTokens(s string) int {
 }
 
 // EstimateTokens 估算一组工作消息在下次请求中的 token 消耗。
-// ReasoningContent 不会回传模型接口，因此不计入。
+// ReasoningContent 仅用于展示与归档不回传，不计入；Responses API 同轮会回传的 ReasoningItems 需计入估算。
 func EstimateTokens(messages []*llm.Message) int {
 	total := 0
 	for _, msg := range messages {
@@ -33,6 +33,25 @@ func EstimateTokens(messages []*llm.Message) int {
 		}
 		total += 4
 		total += EstimateTextTokens(msg.Content)
+		for _, ri := range msg.ReasoningItems {
+			total += 4
+			hasText := false
+			for _, p := range ri.Summary {
+				if p.Text != "" {
+					hasText = true
+					total += EstimateTextTokens(p.Text)
+				}
+			}
+			for _, p := range ri.Content {
+				if p.Text != "" {
+					hasText = true
+					total += EstimateTextTokens(p.Text)
+				}
+			}
+			if !hasText && ri.EncryptedContent != "" {
+				total += EstimateTextTokens(ri.EncryptedContent)
+			}
+		}
 		if msg.ToolCallID != "" {
 			total += EstimateTextTokens(msg.ToolCallID)
 		}

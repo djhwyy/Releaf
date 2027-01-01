@@ -56,14 +56,15 @@ type responsesContentPart struct {
 }
 
 type responsesOutputItem struct {
-	ID        string                 `json:"id"`
-	Type      string                 `json:"type"`
-	Role      string                 `json:"role"`
-	CallID    string                 `json:"call_id"`
-	Name      string                 `json:"name"`
-	Arguments string                 `json:"arguments"`
-	Content   []responsesContentPart `json:"content"`
-	Summary   []responsesContentPart `json:"summary"`
+	ID               string                 `json:"id"`
+	Type             string                 `json:"type"`
+	Role             string                 `json:"role"`
+	CallID           string                 `json:"call_id"`
+	Name             string                 `json:"name"`
+	Arguments        string                 `json:"arguments"`
+	Content          []responsesContentPart `json:"content"`
+	Summary          []responsesContentPart `json:"summary"`
+	EncryptedContent string                 `json:"encrypted_content"`
 }
 
 type responsesResponse struct {
@@ -107,6 +108,23 @@ func (c *OpenAIClient) buildResponsesPayload(req *ChatRequest, stream bool) ([]b
 				systemParts = append(systemParts, m.Content)
 			}
 		case RoleAssistant:
+			for _, ri := range m.ReasoningItems {
+				if len(ri.Summary) == 0 && len(ri.Content) == 0 && ri.EncryptedContent == "" {
+					continue
+				}
+				summary := normalizeReasoningParts(ri.Summary, "summary_text")
+				item := map[string]any{
+					"type":    "reasoning",
+					"summary": summary,
+				}
+				if len(ri.Content) > 0 {
+					item["content"] = normalizeReasoningParts(ri.Content, "reasoning_text")
+				}
+				if ri.EncryptedContent != "" {
+					item["encrypted_content"] = ri.EncryptedContent
+				}
+				input = append(input, item)
+			}
 			if m.Content != "" {
 				input = append(input, map[string]any{
 					"type": "message",
@@ -299,6 +317,7 @@ func (c *OpenAIClient) streamChatResponses(ctx context.Context, req *ChatRequest
 
 	var completed *responsesResponse
 	var collectedText, collectedReasoning strings.Builder
+	var streamReasoningItems []ReasoningItem
 	reader := bufio.NewReader(resp.Body)
 	done := false
 	for !done {
@@ -350,16 +369,23 @@ func (c *OpenAIClient) streamChatResponses(ctx context.Context, req *ChatRequest
 						pc.args = ev.Arguments
 					}
 				case "response.output_item.done":
-					if ev.Item != nil && ev.Item.Type == "function_call" {
-						pc := upsert(keyFor(ev.Item.ID, ev.OutputIndex), ev.Item.ID)
-						if ev.Item.CallID != "" {
-							pc.callID = ev.Item.CallID
-						}
-						if ev.Item.Name != "" {
-							pc.name = ev.Item.Name
-						}
-						if ev.Item.Arguments != "" {
-							pc.args = ev.Item.Arguments
+					if ev.Item != nil {
+						switch ev.Item.Type {
+						case "function_call":
+							pc := upsert(keyFor(ev.Item.ID, ev.OutputIndex), ev.Item.ID)
+							if ev.Item.CallID != "" {
+								pc.callID = ev.Item.CallID
+							}
+							if ev.Item.Name != "" {
+								pc.name = ev.Item.Name
+							}
+							if ev.Item.Arguments != "" {
+								pc.args = ev.Item.Arguments
+							}
+						case "reasoning":
+							if ri, ok := toReasoningItem(*ev.Item); ok {
+								streamReasoningItems = append(streamReasoningItems, ri)
+							}
 						}
 					}
 				case "response.completed":
@@ -422,6 +448,9 @@ func (c *OpenAIClient) streamChatResponses(ctx context.Context, req *ChatRequest
 		if out.Message.ReasoningContent == "" && collectedReasoning.Len() > 0 {
 			out.Message.ReasoningContent = collectedReasoning.String()
 		}
+		if len(out.Message.ReasoningItems) == 0 && len(streamReasoningItems) > 0 {
+			out.Message.ReasoningItems = streamReasoningItems
+		}
 		if len(out.Message.ToolCalls) == 0 && len(order) > 0 {
 			for _, key := range order {
 				pc := calls[key]
@@ -454,6 +483,9 @@ func (c *OpenAIClient) streamChatResponses(ctx context.Context, req *ChatRequest
 		Role:             RoleAssistant,
 		Content:          collectedText.String(),
 		ReasoningContent: collectedReasoning.String(),
+	}
+	if len(streamReasoningItems) > 0 {
+		msg.ReasoningItems = streamReasoningItems
 	}
 	for _, key := range order {
 		pc := calls[key]
@@ -507,6 +539,7 @@ func parseResponsesResponse(parsed *responsesResponse, raw []byte) (*ChatRespons
 
 	var text, reasoning strings.Builder
 	var calls []ToolCall
+	var reasoningItems []ReasoningItem
 	for _, item := range parsed.Output {
 		switch item.Type {
 		case "message":
@@ -533,6 +566,9 @@ func parseResponsesResponse(parsed *responsesResponse, raw []byte) (*ChatRespons
 				},
 			})
 		case "reasoning":
+			if ri, ok := toReasoningItem(item); ok {
+				reasoningItems = append(reasoningItems, ri)
+			}
 			appendText := func(s string) {
 				if s == "" {
 					return
@@ -555,6 +591,7 @@ func parseResponsesResponse(parsed *responsesResponse, raw []byte) (*ChatRespons
 		Role:             RoleAssistant,
 		Content:          text.String(),
 		ReasoningContent: reasoning.String(),
+		ReasoningItems:   reasoningItems,
 		ToolCalls:        calls,
 	}
 	msg.Normalize()
@@ -584,4 +621,52 @@ func parseResponsesResponse(parsed *responsesResponse, raw []byte) (*ChatRespons
 		FinishReason: finish,
 		Usage:        usage,
 	}, nil
+}
+
+func toReasoningItem(item responsesOutputItem) (ReasoningItem, bool) {
+	var ri ReasoningItem
+	ri.ID = item.ID
+	ri.EncryptedContent = item.EncryptedContent
+	for _, part := range item.Summary {
+		if part.Text == "" {
+			continue
+		}
+		partType := part.Type
+		if partType == "" {
+			partType = "summary_text"
+		}
+		ri.Summary = append(ri.Summary, ReasoningPart{Type: partType, Text: part.Text})
+	}
+	for _, part := range item.Content {
+		if part.Text == "" {
+			continue
+		}
+		partType := part.Type
+		if partType == "" {
+			partType = "reasoning_text"
+		}
+		ri.Content = append(ri.Content, ReasoningPart{Type: partType, Text: part.Text})
+	}
+	if len(ri.Summary) == 0 && len(ri.Content) == 0 && ri.EncryptedContent == "" {
+		return ReasoningItem{}, false
+	}
+	return ri, true
+}
+
+func normalizeReasoningParts(parts []ReasoningPart, defaultType string) []ReasoningPart {
+	if len(parts) == 0 {
+		return []ReasoningPart{}
+	}
+	out := make([]ReasoningPart, 0, len(parts))
+	for _, p := range parts {
+		if p.Text == "" {
+			continue
+		}
+		pt := p.Type
+		if pt == "" {
+			pt = defaultType
+		}
+		out = append(out, ReasoningPart{Type: pt, Text: p.Text})
+	}
+	return out
 }

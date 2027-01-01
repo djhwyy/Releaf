@@ -266,3 +266,100 @@ func TestResponsesMultimodalFunctionCallOutput(t *testing.T) {
 		t.Fatalf("unexpected input_image part: %+v", outArr[1])
 	}
 }
+
+func TestResponsesReasoningItemRoundTripStreamingAndNonStreaming(t *testing.T) {
+	var capturedInputs [][]map[string]any
+	callNum := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callNum++
+		var body struct {
+			Input  []map[string]any `json:"input"`
+			Stream bool             `json:"stream"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request %d: %v", callNum, err)
+		}
+		capturedInputs = append(capturedInputs, body.Input)
+		if body.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"流式思考片段\"}\n\n"))
+			_, _ = w.Write([]byte("data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_stream\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"enc-stream-1\",\"content\":[{\"type\":\"reasoning_text\",\"text\":\"流式思考片段\"}]}}\n\n"))
+			_, _ = w.Write([]byte("data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if callNum == 1 {
+			_, _ = w.Write([]byte(`{
+				"id":"resp_1","status":"completed",
+				"output":[
+					{"id":"rs_1","type":"reasoning","summary":[],"encrypted_content":"enc-1","content":[{"type":"reasoning_text","text":"先查 handler.go 确认入口"}]},
+					{"id":"fc_1","type":"function_call","call_id":"c1","name":"read_file","arguments":"{\"path\":\"handler.go\"}"}
+				]
+			}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"resp_2","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"已完成"}]}]}`))
+	}))
+	defer srv.Close()
+
+	client := NewOpenAIClient(OpenAIConfig{BaseURL: srv.URL + "/v1", Model: "deepseek-test", WireAPI: "responses"})
+
+	// 1. 非流式解析 reasoning item（含 encrypted_content 与 content）
+	resp1, err := client.Chat(context.Background(), &ChatRequest{
+		Messages: []Message{{Role: RoleUser, Content: "分析入口"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp1.Message.ReasoningContent != "先查 handler.go 确认入口" || len(resp1.Message.ReasoningItems) != 1 {
+		t.Fatalf("reasoning 解析异常: content=%q items=%+v", resp1.Message.ReasoningContent, resp1.Message.ReasoningItems)
+	}
+	if resp1.Message.ReasoningItems[0].EncryptedContent != "enc-1" {
+		t.Fatalf("缺少 encrypted_content: %+v", resp1.Message.ReasoningItems[0])
+	}
+	// llm.Message 序列化到事件流 JSONL 时不应重复写出 reasoning_items（快照由 storedMessage 单独持久化）
+	if rawMsg, err := json.Marshal(resp1.Message); err != nil || strings.Contains(string(rawMsg), "reasoning_items") || strings.Contains(string(rawMsg), "enc-1") {
+		t.Fatalf("llm.Message JSON 不应重复序列化 ReasoningItems: raw=%s err=%v", string(rawMsg), err)
+	}
+
+	// 2. 下一轮将 resp1.Message 与工具回执一起回传：应把 type=reasoning 置于 function_call 之前，不带 id 且保留 summary=[]
+	_, err = client.Chat(context.Background(), &ChatRequest{
+		Messages: []Message{
+			{Role: RoleUser, Content: "分析入口"},
+			resp1.Message,
+			{Role: RoleTool, ToolCallID: "c1", Name: "read_file", Content: "package main"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(capturedInputs) != 2 || len(capturedInputs[1]) != 4 {
+		t.Fatalf("期望 4 条 input(user, reasoning, function_call, function_call_output)，实际: %+v", capturedInputs)
+	}
+	reaItem := capturedInputs[1][1]
+	if reaItem["type"] != "reasoning" || reaItem["encrypted_content"] != "enc-1" {
+		t.Fatalf("reasoning 回传项异常: %+v", reaItem)
+	}
+	if _, hasID := reaItem["id"]; hasID {
+		t.Fatalf("stateless Responses 回传不应携带服务端 reasoning id: %+v", reaItem)
+	}
+	if sumArr, ok := reaItem["summary"].([]any); !ok || len(sumArr) != 0 {
+		t.Fatalf("reasoning.summary 应序列化为空数组 []: %#v", reaItem["summary"])
+	}
+	if capturedInputs[1][2]["type"] != "function_call" {
+		t.Fatalf("reasoning 必须位于对应 function_call 之前: %+v", capturedInputs[1])
+	}
+
+	// 3. 流式无 response.completed 时，也应从 response.output_item.done 保真收集 ReasoningItems
+	streamResp, err := client.StreamChat(context.Background(), &ChatRequest{
+		Messages: []Message{{Role: RoleUser, Content: "流式测试"}},
+		Stream:   true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(streamResp.Message.ReasoningItems) != 1 || streamResp.Message.ReasoningItems[0].EncryptedContent != "enc-stream-1" || streamResp.Message.ReasoningContent != "流式思考片段" {
+		t.Fatalf("流式 reasoning item 收集失败: %+v", streamResp.Message)
+	}
+}
